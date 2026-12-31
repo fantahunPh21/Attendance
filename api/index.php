@@ -37,6 +37,7 @@ use App\AttendanceService;
 use App\BioTimeSyncService;
 use App\Auth;
 use App\Device;
+use App\DeviceService;
 use App\Json;
 use App\PayrollService;
 use App\SyncService;
@@ -51,7 +52,8 @@ try {
     $config = require __DIR__ . '/../config.php';
     $db     = Database::connect($config['database']);
 } catch (Throwable $e) {
-    Json::out(['error' => 'bootstrap_failed', 'message' => $e->getMessage()], 500);
+    error_log('bootstrap failed: ' . $e->getMessage());
+    Json::out(['error' => 'bootstrap_failed', 'message' => 'The server could not reach its database. See the server log.'], 500);
 }
 
 $method = $_SERVER['REQUEST_METHOD'];
@@ -105,6 +107,16 @@ function castEmployee(array $r): array
     return $r;
 }
 
+/** Pay settings are visible to admin/hr only. */
+function visibleEmployee(array $r): array
+{
+    $r = castEmployee($r);
+    if (!in_array(currentUser()['role'] ?? '', ['admin', 'hr'], true)) {
+        unset($r['salary'], $r['hourly_rate']);
+    }
+    return $r;
+}
+
 function castDaily(array $r): array
 {
     foreach (['id', 'employee_id', 'shift_id', 'is_workday', 'is_holiday',
@@ -140,15 +152,21 @@ function deviceConnect(array $config): ZKTeco
     return Device::connect($config);
 }
 
-function withDevice(array $config, callable $fn)
+/**
+ * Run $fn against the terminal, then always re-enable and disconnect it.
+ * $fn must return [payload, status]; calling Json::out() inside it would exit
+ * before the cleanup runs.
+ */
+function withDevice(array $config, callable $fn): void
 {
     $zk = deviceConnect($config);
     try {
-        return $fn($zk);
+        [$payload, $code] = $fn($zk);
     } finally {
-        $zk->disableDevice();
+        $zk->enableDevice();
         $zk->disconnect();
     }
+    Json::out($payload, $code);
 }
 
 function deviceError(Throwable $e): void
@@ -169,11 +187,38 @@ $routes = [
     // ------------------------------------------------------------------ auth
     ['POST', '#^/api/auth/login$#', function () use ($db) {
         $b = Json::body();
-        $user = Auth::login($db, (string) ($b['username'] ?? ''), (string) ($b['password'] ?? ''));
-        if (!$user) {
-            Json::out(['error' => 'invalid_credentials'], 401);
+        $res = Auth::attemptLogin($db, trim((string) ($b['username'] ?? '')), (string) ($b['password'] ?? ''));
+        if (isset($res['error'])) {
+            $payload = ['error' => $res['error']];
+            if (isset($res['message'])) {
+                $payload['message'] = $res['message'];
+            }
+            Json::out($payload, (int) ($res['status'] ?? 401));
         }
-        Json::out(['user' => $user]);
+        Json::out(['user' => $res['user']]);
+    }],
+
+    ['GET', '#^/api/auth/me$#', function () {
+        Json::out(['user' => currentUser()]);
+    }],
+
+    ['POST', '#^/api/auth/password$#', function () use ($db) {
+        $u = currentUser();
+        $b = Json::body();
+        $current = (string) ($b['current_password'] ?? '');
+        $next    = (string) ($b['new_password'] ?? '');
+        if (strlen($next) < 8) {
+            Json::out(['error' => 'password_too_short', 'message' => 'New password must be at least 8 characters.'], 422);
+        }
+        $stmt = $db->prepare('SELECT password_hash FROM admin_users WHERE id = :id LIMIT 1');
+        $stmt->execute(['id' => $u['id']]);
+        $hash = $stmt->fetchColumn();
+        if (!$hash || !password_verify($current, (string) $hash)) {
+            Json::out(['error' => 'invalid_current_password', 'message' => 'Current password is incorrect.'], 403);
+        }
+        $db->prepare('UPDATE admin_users SET password_hash = :h WHERE id = :id')
+           ->execute(['h' => password_hash($next, PASSWORD_DEFAULT), 'id' => $u['id']]);
+        Json::out(['status' => 'updated']);
     }],
 
     ['POST', '#^/api/auth/logout$#', function () use ($db) {
@@ -183,6 +228,157 @@ $routes = [
             Auth::logout($db, $token);
         }
         Json::out(['status' => 'ok']);
+    }],
+
+    // ------------------------------------------------------------- users (admin-only gated auth)
+    ['GET', '#^/api/users$#', function () use ($db) {
+        requireRole(['admin']);
+        $where = [];
+        $params = [];
+        if (isset($_GET['status']) && in_array($_GET['status'], ['pending', 'active', 'disabled'], true)) {
+            $where[] = 'au.status = :status';
+            $params['status'] = $_GET['status'];
+        }
+        $sql = 'SELECT au.id, au.username, au.name, au.role, au.status, au.employee_id,
+                       au.last_login_at, au.created_at, e.name AS employee_name
+                FROM admin_users au
+                LEFT JOIN employees e ON e.id = au.employee_id';
+        if ($where) {
+            $sql .= ' WHERE ' . implode(' AND ', $where);
+        }
+        $sql .= " ORDER BY FIELD(au.status, 'pending', 'active', 'disabled'), au.username ASC";
+        $stmt = $db->prepare($sql);
+        $stmt->execute($params);
+        Json::out(['users' => array_map([Auth::class, 'presentAdmin'], $stmt->fetchAll())]);
+    }],
+
+    ['POST', '#^/api/users$#', function () use ($db) {
+        requireRole(['admin']);
+        $b = Json::body();
+        $username = trim((string) ($b['username'] ?? ''));
+        $password = (string) ($b['password'] ?? '');
+        $role     = (string) ($b['role'] ?? 'user');
+        $status   = (string) ($b['status'] ?? 'active');
+        $name     = trim((string) ($b['name'] ?? ''));
+        $empId    = isset($b['employee_id']) && $b['employee_id'] !== '' ? (int) $b['employee_id'] : null;
+
+        if ($username === '' || !preg_match('/^[a-zA-Z0-9._-]{3,50}$/', $username)) {
+            Json::out(['error' => 'invalid_username', 'message' => 'Username must be 3–50 characters.'], 422);
+        }
+        if (strlen($password) < 8) {
+            Json::out(['error' => 'password_too_short', 'message' => 'Password must be at least 8 characters.'], 422);
+        }
+        if (!in_array($role, ['admin', 'hr', 'user'], true)) {
+            Json::out(['error' => 'invalid_role'], 422);
+        }
+        if (!in_array($status, ['pending', 'active', 'disabled'], true)) {
+            Json::out(['error' => 'invalid_status'], 422);
+        }
+
+        $db->prepare(
+            'INSERT INTO admin_users (username, password_hash, name, role, status, employee_id)
+             VALUES (:u, :h, :n, :r, :s, :e)'
+        )->execute([
+            'u' => $username,
+            'h' => password_hash($password, PASSWORD_DEFAULT),
+            'n' => $name !== '' ? mb_substr($name, 0, 100) : $username,
+            'r' => $role,
+            's' => $status,
+            'e' => $empId,
+        ]);
+
+        $stmt = $db->prepare(
+            'SELECT au.*, e.name AS employee_name
+             FROM admin_users au LEFT JOIN employees e ON e.id = au.employee_id
+             WHERE au.id = :id'
+        );
+        $stmt->execute(['id' => (int) $db->lastInsertId()]);
+        Json::out(['user' => Auth::presentAdmin($stmt->fetch())], 201);
+    }],
+
+    ['PATCH', '#^/api/users/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin']);
+        $id = (int) $m[1];
+        $me = currentUser();
+
+        $curStmt = $db->prepare('SELECT * FROM admin_users WHERE id = :id LIMIT 1');
+        $curStmt->execute(['id' => $id]);
+        $existing = $curStmt->fetch();
+        if (!$existing) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+
+        $b = Json::body();
+        $set = [];
+        $params = ['id' => $id];
+
+        if (array_key_exists('name', $b)) {
+            $set[] = 'name = :name';
+            $params['name'] = trim((string) $b['name']) ?: null;
+        }
+        if (array_key_exists('role', $b)) {
+            if (!in_array($b['role'], ['admin', 'hr', 'user'], true)) {
+                Json::out(['error' => 'invalid_role'], 422);
+            }
+            if ($id === (int) $me['id'] && $b['role'] !== 'admin') {
+                Json::out(['error' => 'cannot_demote_self', 'message' => 'You cannot remove your own admin role.'], 422);
+            }
+            $set[] = 'role = :role';
+            $params['role'] = $b['role'];
+        }
+        if (array_key_exists('status', $b)) {
+            if (!in_array($b['status'], ['pending', 'active', 'disabled'], true)) {
+                Json::out(['error' => 'invalid_status'], 422);
+            }
+            if ($id === (int) $me['id'] && $b['status'] !== 'active') {
+                Json::out(['error' => 'cannot_disable_self', 'message' => 'You cannot disable your own account.'], 422);
+            }
+            $set[] = 'status = :status';
+            $params['status'] = $b['status'];
+            if ($b['status'] !== 'active') {
+                $set[] = 'token = NULL, token_expires_at = NULL';
+            }
+        }
+        if (array_key_exists('employee_id', $b)) {
+            $set[] = 'employee_id = :employee_id';
+            $params['employee_id'] = ($b['employee_id'] === '' || $b['employee_id'] === null) ? null : (int) $b['employee_id'];
+        }
+        if (array_key_exists('password', $b) && (string) $b['password'] !== '') {
+            if (strlen((string) $b['password']) < 8) {
+                Json::out(['error' => 'password_too_short', 'message' => 'Password must be at least 8 characters.'], 422);
+            }
+            $set[] = 'password_hash = :hash';
+            $params['hash'] = password_hash((string) $b['password'], PASSWORD_DEFAULT);
+            // Force re-login on password reset by another admin
+            if ($id !== (int) $me['id']) {
+                $set[] = 'token = NULL, token_expires_at = NULL';
+            }
+        }
+
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+
+        $db->prepare('UPDATE admin_users SET ' . implode(', ', $set) . ' WHERE id = :id')
+           ->execute($params);
+
+        $stmt = $db->prepare(
+            'SELECT au.*, e.name AS employee_name
+             FROM admin_users au LEFT JOIN employees e ON e.id = au.employee_id
+             WHERE au.id = :id'
+        );
+        $stmt->execute(['id' => $id]);
+        Json::out(['user' => Auth::presentAdmin($stmt->fetch())]);
+    }],
+
+    ['DELETE', '#^/api/users/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin']);
+        $id = (int) $m[1];
+        if ($id === (int) currentUser()['id']) {
+            Json::out(['error' => 'cannot_delete_self', 'message' => 'You cannot delete your own account.'], 422);
+        }
+        $db->prepare('DELETE FROM admin_users WHERE id = :id')->execute(['id' => $id]);
+        Json::out(['status' => 'deleted']);
     }],
 
     // ------------------------------------------------------------- departments
@@ -231,7 +427,7 @@ $routes = [
 
         $stmt = $db->prepare($sql);
         $stmt->execute($params);
-        Json::out(['employees' => array_map('castEmployee', $stmt->fetchAll())]);
+        Json::out(['employees' => array_map('visibleEmployee', $stmt->fetchAll())]);
     }],
 
     ['POST', '#^/api/employees$#', function () use ($db) {
@@ -265,7 +461,7 @@ $routes = [
                 'active'          => array_key_exists('active', $b) ? (int) $b['active'] : 1,
             ]);
         } catch (PDOException $e) {
-            if (str_contains($e->getMessage(), 'Duplicate')) {
+            if (strpos($e->getMessage(), 'Duplicate') !== false) {
                 Json::out(['error' => 'duplicate_zk_uid_or_userid'], 409);
             }
             throw $e;
@@ -278,7 +474,7 @@ $routes = [
         if (!$emp) {
             Json::out(['error' => 'not_found'], 404);
         }
-        Json::out(['employee' => $emp]);
+        Json::out(['employee' => visibleEmployee($emp)]);
     }],
 
     ['PATCH', '#^/api/employees/(\d+)$#', function ($m) use ($db) {
@@ -396,9 +592,17 @@ $routes = [
         Json::out(['status' => 'updated']);
     }],
 
-    ['DELETE', '#^/api/shifts/(\d+)$#', function ($m) use ($db) {
+    ['DELETE', '#^/api/shifts/(\d+)$#', function ($m) use ($db, $config) {
         requireRole(['admin', 'hr']);
         $id = (int) $m[1];
+        if ($id === (int) ($config['attendance']['default_shift_id'] ?? 1)) {
+            Json::out(['error' => 'default_shift', 'message' => 'This is the default shift and cannot be deleted.'], 409);
+        }
+        $used = $db->prepare('SELECT COUNT(*) FROM employee_shifts WHERE shift_id = :id');
+        $used->execute(['id' => $id]);
+        if ($used->fetchColumn() > 0) {
+            Json::out(['error' => 'shift_in_use', 'message' => 'Remove this shift\'s assignments before deleting it.'], 409);
+        }
         $db->prepare('DELETE FROM shifts WHERE id = :id')->execute(['id' => $id]);
         Json::out(['status' => 'deleted']);
     }],
@@ -707,7 +911,8 @@ $routes = [
         $db->prepare(
             'INSERT INTO attendance_corrections (employee_id, work_date, check_in, check_out, note, created_by)
              VALUES (:emp, :date, :ci, :co, :note, :by)
-             ON DUPLICATE KEY UPDATE check_in = VALUES(check_in), check_out = VALUES(check_out), note = VALUES(note)'
+             ON DUPLICATE KEY UPDATE check_in = VALUES(check_in), check_out = VALUES(check_out),
+                                     note = COALESCE(VALUES(note), note)'
         )->execute([
             'emp'  => $emp,
             'date' => $workDate,
@@ -795,7 +1000,7 @@ $routes = [
         Json::out(['leave_requests' => $rows]);
     }],
 
-    ['POST', '#^/api/leave$#', function () use ($db) {
+    ['POST', '#^/api/leave$#', function () use ($db, $config) {
         $b = Json::body();
         $empId = (int) ($b['employee_id'] ?? 0);
         $from  = $b['date_from'] ?? null;
@@ -808,6 +1013,12 @@ $routes = [
             Json::out(['error' => 'employee_not_found'], 422);
         }
 
+        $status = 'pending';
+        if (in_array(currentUser()['role'], ['admin', 'hr'], true)
+            && in_array($b['status'] ?? '', ['approved', 'rejected'], true)) {
+            $status = $b['status'];
+        }
+
         $db->prepare(
             'INSERT INTO leave_requests (employee_id, date_from, date_to, type, hours, status)
              VALUES (:emp, :from, :to, :type, :hours, :status)'
@@ -817,9 +1028,14 @@ $routes = [
             'to'     => $to,
             'type'   => $b['type'] ?? 'annual',
             'hours'  => $b['hours'] ?? null,
-            'status' => $b['status'] ?? 'pending',
+            // Only admin/hr may create an already-decided request.
+            'status' => $status,
         ]);
-        Json::out(['id' => (int) $db->lastInsertId()], 201);
+        $id = (int) $db->lastInsertId();
+        if ($status === 'approved') {
+            AttendanceService::processRange($db, $config, $from, $to);
+        }
+        Json::out(['id' => $id], 201);
     }],
 
     ['PATCH', '#^/api/leave/(\d+)$#', function ($m) use ($db, $config) {
@@ -866,9 +1082,18 @@ $routes = [
         Json::out(['status' => 'updated']);
     }],
 
-    ['DELETE', '#^/api/leave/(\d+)$#', function ($m) use ($db) {
+    ['DELETE', '#^/api/leave/(\d+)$#', function ($m) use ($db, $config) {
         requireRole(['admin', 'hr']);
+        $stmt = $db->prepare('SELECT date_from, date_to, status FROM leave_requests WHERE id = :id');
+        $stmt->execute(['id' => (int) $m[1]]);
+        $leave = $stmt->fetch();
+        if (!$leave) {
+            Json::out(['error' => 'not_found'], 404);
+        }
         $db->prepare('DELETE FROM leave_requests WHERE id = :id')->execute(['id' => (int) $m[1]]);
+        if ($leave['status'] === 'approved') {
+            AttendanceService::processRange($db, $config, $leave['date_from'], $leave['date_to']);
+        }
         Json::out(['status' => 'deleted']);
     }],
 
@@ -911,10 +1136,10 @@ $routes = [
         $lines->execute(['id' => (int) $m[1]]);
         $ls = $lines->fetchAll();
         foreach ($ls as &$l) {
-            foreach (['id', 'run_id', 'employee_id', 'late_minutes_total', 'leave_days'] as $f) {
+            foreach (['id', 'run_id', 'employee_id', 'late_minutes_total'] as $f) {
                 $l[$f] = (int) $l[$f];
             }
-            foreach (['regular_hours', 'overtime_hours', 'absent_days_total',
+            foreach (['regular_hours', 'overtime_hours', 'absent_days_total', 'leave_days',
                       'gross_pay', 'deductions', 'net_pay'] as $f) {
                 $l[$f] = (float) $l[$f];
             }
@@ -935,7 +1160,8 @@ $routes = [
         }
 
         try {
-            $result = PayrollService::run($db, $config['payroll'] ?? [], $start, $end, $desc);
+            @set_time_limit(0);
+            $result = PayrollService::run($db, $config['payroll'] ?? [], $start, $end, $desc, $config);
         } catch (Throwable $e) {
             Json::out(['error' => 'payroll_failed', 'message' => $e->getMessage()], 400);
         }
@@ -1001,11 +1227,161 @@ $routes = [
         ]);
     }],
 
-    // ------------------------------------------------------------------ device
-    ['GET', '#^/api/device/users$#', function () use ($config) {
+    // ------------------------------------------------------------------ devices (multi-machine)
+    ['GET', '#^/api/devices$#', function () use ($db) {
         requireRole(['admin', 'hr']);
+        DeviceService::ensureTable($db);
+        $rows = $db->query('SELECT * FROM devices ORDER BY active DESC, name ASC')->fetchAll();
+        Json::out(['devices' => array_map([DeviceService::class, 'present'], $rows)]);
+    }],
+
+    ['POST', '#^/api/devices$#', function () use ($db) {
+        requireRole(['admin', 'hr']);
+        DeviceService::ensureTable($db);
+        $b = Json::body();
+        $name = trim((string) ($b['name'] ?? ''));
+        $host = trim((string) ($b['host'] ?? ''));
+        $type = (string) ($b['source_type'] ?? 'device');
+        if ($name === '' || $host === '') {
+            Json::out(['error' => 'name_and_host_required'], 422);
+        }
+        if (!in_array($type, ['device', 'biotime'], true)) {
+            Json::out(['error' => 'invalid_source_type'], 422);
+        }
+        $port = isset($b['port']) && $b['port'] !== ''
+            ? (int) $b['port']
+            : ($type === 'biotime' ? 81 : 4370);
+        $timeout = max(5, min(60, (int) ($b['timeout'] ?? 30)));
+        $stmt = $db->prepare(
+            'INSERT INTO devices (name, source_type, host, port, timeout, username, password, location, active)
+             VALUES (:name, :type, :host, :port, :timeout, :username, :password, :location, :active)'
+        );
+        $stmt->execute([
+            'name'     => $name,
+            'type'     => $type,
+            'host'     => $host,
+            'port'     => $port,
+            'timeout'  => $timeout,
+            'username' => ($b['username'] ?? '') !== '' ? (string) $b['username'] : null,
+            'password' => ($b['password'] ?? '') !== '' ? (string) $b['password'] : null,
+            'location' => trim((string) ($b['location'] ?? '')) ?: null,
+            'active'   => array_key_exists('active', $b) ? (int) $b['active'] : 1,
+        ]);
+        $row = DeviceService::find($db, (int) $db->lastInsertId());
+        Json::out(['device' => DeviceService::present($row)], 201);
+    }],
+
+    ['PATCH', '#^/api/devices/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        DeviceService::ensureTable($db);
+        $id = (int) $m[1];
+        $existing = DeviceService::find($db, $id);
+        if (!$existing) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        $b = Json::body();
+        $set = [];
+        $params = ['id' => $id];
+        foreach (['name', 'source_type', 'host', 'port', 'timeout', 'username', 'location', 'active'] as $f) {
+            if (!array_key_exists($f, $b)) {
+                continue;
+            }
+            if ($f === 'source_type' && !in_array($b[$f], ['device', 'biotime'], true)) {
+                Json::out(['error' => 'invalid_source_type'], 422);
+            }
+            $set[] = "$f = :$f";
+            $params[$f] = ($b[$f] === '' && in_array($f, ['username', 'location'], true)) ? null : $b[$f];
+        }
+        if (array_key_exists('password', $b) && $b['password'] !== '' && $b['password'] !== null) {
+            $set[] = 'password = :password';
+            $params['password'] = (string) $b['password'];
+        }
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+        $db->prepare('UPDATE devices SET ' . implode(', ', $set) . ' WHERE id = :id')->execute($params);
+        Json::out(['device' => DeviceService::present(DeviceService::find($db, $id))]);
+    }],
+
+    ['DELETE', '#^/api/devices/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        DeviceService::ensureTable($db);
+        $db->prepare('DELETE FROM devices WHERE id = :id')->execute(['id' => (int) $m[1]]);
+        Json::out(['status' => 'deleted']);
+    }],
+
+    ['POST', '#^/api/devices/(\d+)/test$#', function ($m) use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        DeviceService::ensureTable($db);
+        $dev = DeviceService::find($db, (int) $m[1]);
+        if (!$dev) {
+            Json::out(['error' => 'not_found'], 404);
+        }
         try {
-            withDevice($config, function (ZKTeco $zk) {
+            $result = DeviceService::testConnection($config, $dev);
+            Json::out($result, $result['reachable'] ? 200 : 503);
+        } catch (Throwable $e) {
+            Json::out(['reachable' => false, 'source' => $dev['source_type'], 'message' => $e->getMessage()], 503);
+        }
+    }],
+
+    ['POST', '#^/api/devices/(\d+)/sync$#', function ($m) use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        DeviceService::ensureTable($db);
+        $dev = DeviceService::find($db, (int) $m[1]);
+        if (!$dev) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        $cfg = DeviceService::configFor($config, $dev);
+        $source = $cfg['source'];
+        try {
+            @set_time_limit(0);
+            $result = $source === 'biotime'
+                ? BioTimeSyncService::sync($db, $cfg)
+                : SyncService::sync($db, $cfg);
+            DeviceService::markSynced($db, (int) $dev['id']);
+            Json::out([
+                'device_id' => (int) $dev['id'],
+                'device'    => DeviceService::present(DeviceService::find($db, (int) $dev['id'])),
+                'source'    => $source,
+                'sync'      => $result,
+            ]);
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    // ------------------------------------------------------------------ device
+    ['GET', '#^/api/device/users$#', function () use ($config, $db) {
+        requireRole(['admin', 'hr']);
+        $devCfg = $config;
+        if (!empty($_GET['device_id'])) {
+            DeviceService::ensureTable($db);
+            $dev = DeviceService::find($db, (int) $_GET['device_id']);
+            if ($dev) {
+                $devCfg = DeviceService::configFor($config, $dev);
+            }
+        }
+        $source = $devCfg['source'] ?? 'device';
+        try {
+            if ($source === 'biotime') {
+                $client = new \App\BioTimeClient($devCfg['biotime'] ?? []);
+                $list = [];
+                foreach ($client->paginate('/personnel/api/employees/', [], 500) as $u) {
+                    $first = trim((string) ($u['first_name'] ?? ''));
+                    $last  = trim((string) ($u['last_name'] ?? ''));
+                    $full  = trim($first . ' ' . $last);
+                    $list[] = [
+                        'uid'    => (int) ($u['id'] ?? 0),
+                        'userid' => isset($u['emp_code']) ? (string) $u['emp_code'] : null,
+                        'name'   => $full !== '' ? $full : (string) ($u['emp_code'] ?? ''),
+                        'role'   => 0,
+                        'cardno' => isset($u['card_no']) && $u['card_no'] !== '' ? trim((string) $u['card_no']) : null,
+                    ];
+                }
+                Json::out(['source' => 'biotime', 'users' => $list]);
+            }
+            withDevice($devCfg, function (ZKTeco $zk) {
                 $users = $zk->getUser();
                 $list = [];
                 foreach ($users as $u) {
@@ -1017,7 +1393,7 @@ $routes = [
                         'cardno' => isset($u['cardno']) ? trim((string) $u['cardno']) : null,
                     ];
                 }
-                Json::out(['users' => $list]);
+                return [['source' => 'device', 'users' => $list], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1033,7 +1409,7 @@ $routes = [
                 foreach ($fingerprints as $finger => $tpl) {
                     $out[(int) $finger] = base64_encode($tpl);
                 }
-                Json::out(['uid' => (int) $m[1], 'fingerprints' => $out]);
+                return [['uid' => (int) $m[1], 'fingerprints' => $out], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1051,7 +1427,7 @@ $routes = [
         try {
             withDevice($config, function (ZKTeco $zk) use ($m, $finger, $tpl) {
                 $ok = $zk->enrollFingerprint((int) $m[1], $finger, $tpl);
-                Json::out(['uid' => (int) $m[1], 'finger' => $finger, 'enrolled' => (bool) $ok]);
+                return [['uid' => (int) $m[1], 'finger' => $finger, 'enrolled' => (bool) $ok], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1068,7 +1444,7 @@ $routes = [
         try {
             withDevice($config, function (ZKTeco $zk) use ($m, $fingers) {
                 $removed = $zk->removeFingerprint((int) $m[1], $fingers);
-                Json::out(['uid' => (int) $m[1], 'removed' => $removed]);
+                return [['uid' => (int) $m[1], 'removed' => $removed], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1088,7 +1464,7 @@ $routes = [
                         'quality' => (int) ($info['quality'] ?? 0),
                     ];
                 }
-                Json::out(['uid' => (int) $m[1], 'faces' => $out]);
+                return [['uid' => (int) $m[1], 'faces' => $out], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1105,7 +1481,7 @@ $routes = [
         try {
             withDevice($config, function (ZKTeco $zk) use ($m, $tpl) {
                 $ok = $zk->enrollFaceTemplate((int) $m[1], $tpl);
-                Json::out(['uid' => (int) $m[1], 'enrolled' => (bool) $ok]);
+                return [['uid' => (int) $m[1], 'enrolled' => (bool) $ok], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1131,11 +1507,11 @@ $routes = [
                     }
                 }
                 if (!$detail) {
-                    Json::out(['error' => 'device_user_not_found'], 404);
+                    return [['error' => 'device_user_not_found'], 404];
                 }
                 $fingerprints = $zk->getFingerprint((int) $m[1]);
                 $detail['fingerprint_count'] = count($fingerprints);
-                Json::out(['user' => $detail]);
+                return [['user' => $detail], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1165,7 +1541,7 @@ $routes = [
                     (int) ($b['cardno'] ?? 0)
                 );
                 if (!$ok) {
-                    Json::out(['error' => 'device_set_user_failed'], 400);
+                    return [['error' => 'device_set_user_failed'], 400];
                 }
                 // Mirror into the local DB.
                 $db->prepare(
@@ -1178,7 +1554,7 @@ $routes = [
                     'name'   => mb_substr($name, 0, 100),
                     'role'   => (int) ($b['role'] ?? 0),
                 ]);
-                Json::out(['uid' => $zkUid, 'created' => true], 201);
+                return [['uid' => $zkUid, 'created' => true], 201];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1191,11 +1567,11 @@ $routes = [
             withDevice($config, function (ZKTeco $zk) use ($m, $db) {
                 $ok = $zk->removeUser((int) $m[1]);
                 if (!$ok) {
-                    Json::out(['error' => 'device_remove_user_failed'], 400);
+                    return [['error' => 'device_remove_user_failed'], 400];
                 }
                 $db->prepare('UPDATE employees SET active = 0 WHERE zk_uid = :uid')
                    ->execute(['uid' => (int) $m[1]]);
-                Json::out(['uid' => (int) $m[1], 'removed' => true]);
+                return [['uid' => (int) $m[1], 'removed' => true], 200];
             });
         } catch (Throwable $e) {
             deviceError($e);
@@ -1227,7 +1603,24 @@ foreach ($routes as [$rm, $pattern, $handler]) {
     if (preg_match($pattern, $path, $m)) {
         $pathMatched = true;
         if ($rm === $method) {
-            $handler($m);
+            try {
+                $handler($m);
+            } catch (InvalidArgumentException $e) {
+                Json::out(['error' => 'invalid_request', 'message' => $e->getMessage()], 422);
+            } catch (PDOException $e) {
+                error_log((string) $e);
+                $driverCode = (int) ($e->errorInfo[1] ?? 0);
+                if ($driverCode === 1062) {
+                    Json::out(['error' => 'duplicate', 'message' => 'A record with that value already exists.'], 409);
+                }
+                if (in_array($driverCode, [1048, 1265, 1292, 1366, 1406, 1452], true)) {
+                    Json::out(['error' => 'invalid_value', 'message' => 'One of the values is missing or not valid.'], 422);
+                }
+                Json::out(['error' => 'server_error', 'message' => 'Database error. See the server log.'], 500);
+            } catch (Throwable $e) {
+                error_log((string) $e);
+                Json::out(['error' => 'server_error', 'message' => 'Unexpected server error. See the server log.'], 500);
+            }
         }
     }
 }

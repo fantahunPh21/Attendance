@@ -8,6 +8,7 @@ import {
   formatShortDay,
   formatTime,
   todayISO,
+  toISODate,
 } from '../lib/format';
 import { StatusPill } from '../components/StatusPill';
 
@@ -27,7 +28,7 @@ export function Overview({ user, notify, onNavigate }) {
       const [d, dep, att] = await Promise.all([
         api(`/api/dashboard?date=${targetDate}`),
         api('/api/departments'),
-        api(`/api/attendance?from=${targetDate}&to=${targetDate}&limit=50`),
+        api(`/api/attendance?from=${targetDate}&to=${targetDate}&limit=1000`),
       ]);
       setDash(d);
       setDepts(dep.departments || []);
@@ -50,7 +51,7 @@ export function Overview({ user, notify, onNavigate }) {
     setSyncing(true);
     try {
       const res = await api('/api/device/sync', { method: 'POST' });
-      const added = res.sync?.imported ?? res.sync?.punches_imported ?? 0;
+      const added = res.sync?.attendance ?? 0;
       notify(`Synced from ${res.source}. Imported ${added} new punches.`);
       load(date);
     } catch (err) {
@@ -76,7 +77,7 @@ export function Overview({ user, notify, onNavigate }) {
   for (let i = 6; i >= 0; i -= 1) {
     const dt = new Date(`${date}T00:00:00`);
     dt.setDate(dt.getDate() - i);
-    const key = dt.toISOString().slice(0, 10);
+    const key = toISODate(dt);
     trendDays.push({
       date: key,
       counts: dash?.trend_7d?.[key] || {},

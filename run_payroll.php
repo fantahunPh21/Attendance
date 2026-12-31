@@ -6,9 +6,7 @@
  * a pay period and writes one `payroll_lines` row per employee into a
  * `payroll_runs` record.
  *
- * Pay logic (configurable in config.php 'payroll' section):
- *   - hourly : regular_hours * hourly_rate   + overtime_hours * rate * OT multiplier
- *   - salary : prorated monthly salary by worked-day ratio, minus absence deduction
+ * Pay rules are documented on App\PayrollService::run().
  *
  * Usage:
  *   php run_payroll.php [start] [end] [description]
@@ -49,7 +47,7 @@ logMsg("Running payroll for $start to $end ...");
 
 try {
     $db = Database::connect($config['database']);
-    $result = PayrollService::run($db, $config['payroll'] ?? [], $start, $end, $desc);
+    $result = PayrollService::run($db, $config['payroll'] ?? [], $start, $end, $desc, $config);
 } catch (Throwable $e) {
     logMsg('ERROR: ' . $e->getMessage());
     exit(1);

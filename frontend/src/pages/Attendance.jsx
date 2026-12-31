@@ -12,6 +12,8 @@ import {
 import { StatusPill } from '../components/StatusPill';
 import { Modal } from '../components/Modal';
 
+const PAGE_SIZE = 200;
+
 export function Attendance({ user, notify }) {
   const [tab, setTab] = useState('daily');
   const [from, setFrom] = useState(daysAgoISO(6));
@@ -22,6 +24,7 @@ export function Attendance({ user, notify }) {
   const [daily, setDaily] = useState([]);
   const [dailyTotal, setDailyTotal] = useState(0);
   const [logs, setLogs] = useState([]);
+  const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [corrRow, setCorrRow] = useState(null);
   const [corrForm, setCorrForm] = useState({ check_in: '', check_out: '', note: '' });
@@ -39,14 +42,14 @@ export function Attendance({ user, notify }) {
     setLoading(true);
     try {
       if (tab === 'daily') {
-        const qs = new URLSearchParams({ from, to, limit: '200' });
+        const qs = new URLSearchParams({ from, to, limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) });
         if (statusFilter) qs.set('status', statusFilter);
         if (deptFilter) qs.set('department_id', deptFilter);
         const res = await api(`/api/attendance?${qs.toString()}`);
         setDaily(res.records || []);
         setDailyTotal(res.total || 0);
       } else {
-        const qs = new URLSearchParams({ from, to, limit: '200' });
+        const qs = new URLSearchParams({ from, to, limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) });
         const res = await api(`/api/attendance/logs?${qs.toString()}`);
         setLogs(res.records || []);
       }
@@ -55,7 +58,7 @@ export function Attendance({ user, notify }) {
     } finally {
       setLoading(false);
     }
-  }, [tab, from, to, statusFilter, deptFilter, notify]);
+  }, [tab, page, from, to, statusFilter, deptFilter, notify]);
 
   useEffect(() => {
     loadData();
@@ -64,8 +67,8 @@ export function Attendance({ user, notify }) {
   const openCorrection = (row) => {
     setCorrRow(row);
     setCorrForm({
-      check_in: row.check_in ? row.check_in.slice(11, 16) : '08:30',
-      check_out: row.check_out ? row.check_out.slice(11, 16) : '17:00',
+      check_in: row.check_in ? row.check_in.slice(11, 16) : '',
+      check_out: row.check_out ? row.check_out.slice(11, 16) : '',
       note: '',
     });
   };
@@ -73,6 +76,10 @@ export function Attendance({ user, notify }) {
   const submitCorrection = async (e) => {
     e.preventDefault();
     if (!corrRow) return;
+    if (!corrForm.check_in && !corrForm.check_out) {
+      notify('Enter a check-in or check-out time.', 'error');
+      return;
+    }
     setSaving(true);
     try {
       await api('/api/corrections', {
@@ -112,7 +119,10 @@ export function Attendance({ user, notify }) {
           role="tab"
           aria-selected={tab === 'daily'}
           className={`tab-btn ${tab === 'daily' ? 'active' : ''}`}
-          onClick={() => setTab('daily')}
+          onClick={() => {
+            setTab('daily');
+            setPage(0);
+          }}
         >
           Daily summaries
         </button>
@@ -121,7 +131,10 @@ export function Attendance({ user, notify }) {
           role="tab"
           aria-selected={tab === 'logs'}
           className={`tab-btn ${tab === 'logs' ? 'active' : ''}`}
-          onClick={() => setTab('logs')}
+          onClick={() => {
+            setTab('logs');
+            setPage(0);
+          }}
         >
           Raw device punches
         </button>
@@ -135,7 +148,10 @@ export function Attendance({ user, notify }) {
               className="input"
               aria-label="From date"
               value={from}
-              onChange={(e) => setFrom(e.target.value)}
+              onChange={(e) => {
+                setFrom(e.target.value);
+                setPage(0);
+              }}
             />
             <span className="row-secondary">to</span>
             <input
@@ -143,7 +159,10 @@ export function Attendance({ user, notify }) {
               className="input"
               aria-label="To date"
               value={to}
-              onChange={(e) => setTo(e.target.value)}
+              onChange={(e) => {
+                setTo(e.target.value);
+                setPage(0);
+              }}
             />
             {tab === 'daily' && (
               <>
@@ -151,7 +170,10 @@ export function Attendance({ user, notify }) {
                   className="select"
                   aria-label="Filter by status"
                   value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
+                  onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(0);
+              }}
                 >
                   <option value="">All statuses</option>
                   <option value="present">Present</option>
@@ -165,7 +187,10 @@ export function Attendance({ user, notify }) {
                   className="select"
                   aria-label="Filter by department"
                   value={deptFilter}
-                  onChange={(e) => setDeptFilter(e.target.value)}
+                  onChange={(e) => {
+                setDeptFilter(e.target.value);
+                setPage(0);
+              }}
                 >
                   <option value="">All departments</option>
                   {depts.map((d) => (
@@ -278,6 +303,25 @@ export function Attendance({ user, notify }) {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+        {(page > 0 || (tab === 'daily' ? dailyTotal > PAGE_SIZE : logs.length === PAGE_SIZE)) && (
+          <div className="pager">
+            <button type="button" className="btn btn-sm" disabled={page === 0 || loading} onClick={() => setPage(page - 1)}>
+              Previous
+            </button>
+            <span className="row-secondary tabular">
+              Page {page + 1}
+              {tab === 'daily' && ` of ${Math.max(1, Math.ceil(dailyTotal / PAGE_SIZE))}`}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={loading || (tab === 'daily' ? (page + 1) * PAGE_SIZE >= dailyTotal : logs.length < PAGE_SIZE)}
+              onClick={() => setPage(page + 1)}
+            >
+              Next
+            </button>
           </div>
         )}
       </section>

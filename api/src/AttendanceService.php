@@ -30,6 +30,13 @@ class AttendanceService
             throw new \InvalidArgumentException('Start date is after end date.');
         }
 
+        // Never summarise days that have not happened yet: they would be
+        // recorded as absences.
+        $to = min($to, date('Y-m-d'));
+        if ($from > $to) {
+            return ['rows_written' => 0, 'employees' => 0];
+        }
+
         $defaultShiftId = (int) ($config['attendance']['default_shift_id'] ?? 1);
 
         $employees = $db->query(
@@ -108,14 +115,14 @@ class AttendanceService
             'SELECT punch_time, status
              FROM attendance_logs
              WHERE employee_id = :employee_id
-               AND punch_time >= :day_start AND punch_time < :day_end
+               AND punch_time >= :day_start AND punch_time <= :day_end
              ORDER BY punch_time ASC'
         );
 
         $period = new DatePeriod(
             new DateTimeImmutable($from),
             new DateInterval('P1D'),
-            new DateTimeImmutable($to)->modify('+1 day')
+            (new DateTimeImmutable($to))->modify('+1 day')
         );
 
         $rowsWritten = 0;
@@ -140,10 +147,17 @@ class AttendanceService
                 $shiftId    = $effectiveShifts[$employeeId] ?? $defaultShiftId;
                 $shift      = $shifts[$shiftId] ?? null;
 
+                // A night shift ends on the next calendar day.
+                $dayStart = $workDate . ' 00:00:00';
+                $dayEnd   = $workDate . ' 23:59:59';
+                if (self::isOvernight($shift)) {
+                    $dayStart = self::dailyTime($workDate, $shift['start_time'])->modify('-2 hours')->format('Y-m-d H:i:s');
+                    $dayEnd   = self::shiftEnd($workDate, $shift)->modify('+2 hours')->format('Y-m-d H:i:s');
+                }
                 $getPunches->execute([
                     'employee_id' => $employeeId,
-                    'day_start'   => $workDate . ' 00:00:00',
-                    'day_end'     => $workDate . ' 23:59:59',
+                    'day_start'   => $dayStart,
+                    'day_end'     => $dayEnd,
                 ]);
                 $punches = $getPunches->fetchAll();
 
@@ -160,7 +174,11 @@ class AttendanceService
                         $checkOut = new DateTimeImmutable($c['check_out']);
                     }
                     if ($checkIn !== null && $checkOut === null && $shift !== null && !empty($shift['end_time'])) {
-                        $checkOut = self::dailyTime($workDate, $shift['end_time']);
+                        $checkOut = self::shiftEnd($workDate, $shift);
+                    }
+                    // Night shift entered with both times on the work date.
+                    if ($checkIn !== null && $checkOut !== null && $checkOut <= $checkIn && self::isOvernight($shift)) {
+                        $checkOut = $checkOut->modify('+1 day');
                     }
                 }
 
@@ -211,7 +229,7 @@ class AttendanceService
         $endCut   = null;
         if ($shift !== null && $workDate !== null) {
             $startCut = self::dailyTime($workDate, $shift['start_time'] ?? null);
-            $endCut   = self::dailyTime($workDate, $shift['end_time'] ?? null);
+            $endCut   = self::shiftEnd($workDate, $shift);
             if ($startCut) {
                 $startCut = $startCut->modify('-2 hours');
             }
@@ -259,9 +277,7 @@ class AttendanceService
         $scheduledStart = $shift !== null && !empty($shift['start_time'])
             ? self::dailyTime($workDate, $shift['start_time'])
             : null;
-        $scheduledEnd = $shift !== null && !empty($shift['end_time'])
-            ? self::dailyTime($workDate, $shift['end_time'])
-            : null;
+        $scheduledEnd = self::shiftEnd($workDate, $shift);
 
         if (!$isWorkday) {
             // off day: nothing to compute
@@ -275,10 +291,11 @@ class AttendanceService
                 $earlyLeaveMinutes = (int) round(($scheduledEnd->getTimestamp() - $checkOut->getTimestamp()) / 60);
             }
 
-            $totalMinutes = (int) round(($checkOut->getTimestamp() - $checkIn->getTimestamp()) / 60);
+            $totalMinutes = (int) round(($checkOut->getTimestamp() - $checkIn->getTimestamp()) / 60)
+                - self::breakOverlap($checkIn, $checkOut, $shift, $workDate);
 
             if ($scheduledStart !== null && $scheduledEnd !== null) {
-                $schedMinutes = (int) round(($scheduledEnd->getTimestamp() - $scheduledStart->getTimestamp()) / 60);
+                $schedMinutes = self::scheduledMinutes($shift, $workDate);
                 $overtimeMinutes = max(0, $totalMinutes - $schedMinutes - (int) ($shift['overtime_grace'] ?? 0));
                 $workedMinutes = max(0, $totalMinutes - $overtimeMinutes);
             } else {
@@ -288,7 +305,7 @@ class AttendanceService
             $absentDays = 1;
         }
 
-        if ($isHoliday && $isWorkday) {
+        if ($isHoliday) {
             $status = $onLeave ? 'leave' : 'holiday';
         } elseif ($onLeave) {
             $status = 'leave';
@@ -322,6 +339,49 @@ class AttendanceService
             return null;
         }
         return new DateTimeImmutable($date . ' ' . $time);
+    }
+
+    /** Paid minutes in a shift: its length minus the (unpaid) break. */
+    public static function scheduledMinutes(?array $shift, string $workDate): int
+    {
+        $start = self::dailyTime($workDate, $shift['start_time'] ?? null);
+        $end   = self::shiftEnd($workDate, $shift);
+        if (!$start || !$end) {
+            return 0;
+        }
+        $minutes = (int) round(($end->getTimestamp() - $start->getTimestamp()) / 60);
+        return $minutes - self::breakOverlap($start, $end, $shift, $workDate);
+    }
+
+    private static function isOvernight(?array $shift): bool
+    {
+        return !empty($shift['start_time']) && !empty($shift['end_time'])
+            && $shift['end_time'] <= $shift['start_time'];
+    }
+
+    private static function shiftEnd(string $date, ?array $shift): ?DateTimeImmutable
+    {
+        $end = self::dailyTime($date, $shift['end_time'] ?? null);
+        return $end && self::isOvernight($shift) ? $end->modify('+1 day') : $end;
+    }
+
+    private static function breakOverlap(DateTimeImmutable $from, DateTimeImmutable $to, ?array $shift, string $date): int
+    {
+        $start = self::dailyTime($date, $shift['break_start'] ?? null);
+        $end   = self::dailyTime($date, $shift['break_end'] ?? null);
+        if (!$start || !$end) {
+            return 0;
+        }
+        // Night shift: a break after midnight belongs to the next day.
+        if (self::isOvernight($shift) && $shift['break_start'] < $shift['start_time']) {
+            $start = $start->modify('+1 day');
+            $end   = $end->modify('+1 day');
+        }
+        if ($end <= $start) {
+            $end = $end->modify('+1 day');
+        }
+        $seconds = min($to->getTimestamp(), $end->getTimestamp()) - max($from->getTimestamp(), $start->getTimestamp());
+        return max(0, (int) round($seconds / 60));
     }
 
     private static function weekdayIsWorkday(DateTimeImmutable $day): int

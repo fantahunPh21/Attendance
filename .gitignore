@@ -1,0 +1,6 @@
+# Secrets and data - never commit
+config.php
+*.sql
+!schema.sql
+!seed_demo.sql
+*.log

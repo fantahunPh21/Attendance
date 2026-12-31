@@ -10,7 +10,9 @@ export function Payroll({ user, notify }) {
   const [selected, setSelected] = useState(null);
   const [lines, setLines] = useState([]);
   const [modalOpen, setModalOpen] = useState(false);
+  const [modalError, setModalError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   const isAdmin = user.role === 'admin';
 
@@ -20,6 +22,8 @@ export function Payroll({ user, notify }) {
       setRuns(res.runs || []);
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setLoading(false);
     }
   }, [notify]);
 
@@ -40,6 +44,7 @@ export function Payroll({ user, notify }) {
   const handleRunPayroll = async (e) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
+    setModalError('');
     setSaving(true);
     try {
       const res = await api('/api/payroll/runs', {
@@ -51,16 +56,20 @@ export function Payroll({ user, notify }) {
         }),
       });
       if (res.message === 'no_worked_days_in_period') {
-        notify('No worked days found in that period.', 'error');
+        const msg = 'No payable lines found in that period. Check employee pay rates and attendance.';
+        setModalError(msg);
+        notify(msg, 'error');
       } else {
         notify('Payroll run created.');
         setModalOpen(false);
+        setModalError('');
         await loadRuns();
         if (res.run?.run_id) {
           openRun(res.run.run_id);
         }
       }
     } catch (err) {
+      setModalError(err.message);
       notify(err.message, 'error');
     } finally {
       setSaving(false);
@@ -68,6 +77,7 @@ export function Payroll({ user, notify }) {
   };
 
   const handleApprove = async (id) => {
+    if (!window.confirm('Approve this payroll run? Its period cannot be run again.')) return;
     try {
       await api(`/api/payroll/runs/${id}/approve`, { method: 'POST' });
       notify('Payroll run approved.');
@@ -195,7 +205,10 @@ export function Payroll({ user, notify }) {
         <button
           type="button"
           className="btn btn-primary"
-          onClick={() => setModalOpen(true)}
+          onClick={() => {
+            setModalError('');
+            setModalOpen(true);
+          }}
         >
           <Plus size={16} />
           <span>Run payroll</span>
@@ -203,7 +216,9 @@ export function Payroll({ user, notify }) {
       </div>
 
       <section className="panel">
-        {runs.length === 0 ? (
+        {loading ? (
+          <div className="empty-state">Loading...</div>
+        ) : runs.length === 0 ? (
           <div className="empty-state">
             <div className="empty-title">No payroll runs yet</div>
             Run payroll for a date range to generate employee lines.
@@ -251,7 +266,18 @@ export function Payroll({ user, notify }) {
       </section>
 
       {modalOpen && (
-        <Modal title="Run payroll" onClose={() => setModalOpen(false)}>
+        <Modal
+          title="Run payroll"
+          onClose={() => {
+            setModalError('');
+            setModalOpen(false);
+          }}
+        >
+          {modalError && (
+            <div className="alert-error" role="alert">
+              {modalError}
+            </div>
+          )}
           <form onSubmit={handleRunPayroll}>
             <div className="form-grid">
               <div className="field full">

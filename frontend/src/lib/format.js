@@ -82,12 +82,18 @@ export function statusLabel(status) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+/** YYYY-MM-DD in the viewer's own time zone (toISOString() would use UTC). */
+export function toISODate(d) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+  return toISODate(new Date());
 }
 
 export function daysAgoISO(days) {
   const d = new Date();
   d.setDate(d.getDate() - days);
-  return d.toISOString().slice(0, 10);
+  return toISODate(d);
 }

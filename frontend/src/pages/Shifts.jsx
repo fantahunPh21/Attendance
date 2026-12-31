@@ -3,6 +3,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatDate, formatTime, todayISO } from '../lib/format';
 import { StatusPill } from '../components/StatusPill';
+import { EmployeeSelect } from '../components/EmployeeSelect';
 import { Modal } from '../components/Modal';
 
 export function Shifts({ user, notify }) {
@@ -12,7 +13,9 @@ export function Shifts({ user, notify }) {
   const [days, setDays] = useState([]);
   const [employees, setEmployees] = useState([]);
   const [modal, setModal] = useState(null);
+  const [editItem, setEditItem] = useState(null); // { kind: 'shift'|'assign'|'calendar', data }
   const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   const canManage = user.role === 'admin' || user.role === 'hr';
 
@@ -30,6 +33,8 @@ export function Shifts({ user, notify }) {
       setEmployees(eRes.employees || []);
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setLoading(false);
     }
   }, [notify]);
 
@@ -112,7 +117,58 @@ export function Shifts({ user, notify }) {
     }
   };
 
+  const handleUpdateItem = async (e) => {
+    e.preventDefault();
+    if (!editItem) return;
+    const f = new FormData(e.currentTarget);
+    setSaving(true);
+    try {
+      if (editItem.kind === 'shift') {
+        await api(`/api/shifts/${editItem.data.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name: String(f.get('name')).trim(),
+            start_time: `${f.get('start_time')}:00`,
+            end_time: `${f.get('end_time')}:00`,
+            break_start: f.get('break_start') ? `${f.get('break_start')}:00` : null,
+            break_end: f.get('break_end') ? `${f.get('break_end')}:00` : null,
+            grace_period: Number(f.get('grace_period') || 0),
+            overtime_grace: Number(f.get('overtime_grace') || 0),
+          }),
+        });
+        notify('Shift updated.');
+      } else if (editItem.kind === 'assign') {
+        await api(`/api/employee-shifts/${editItem.data.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            shift_id: Number(f.get('shift_id')),
+            start_date: f.get('start_date'),
+            end_date: f.get('end_date') || null,
+          }),
+        });
+        notify('Assignment updated.');
+      } else if (editItem.kind === 'calendar') {
+        await api(`/api/calendar/${editItem.data.day}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            is_workday: Number(f.get('is_workday')),
+            is_holiday: Number(f.get('is_holiday')),
+            name: String(f.get('name') || '').trim() || null,
+          }),
+        });
+        notify('Calendar day updated.');
+      }
+      setEditItem(null);
+      load();
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const removeItem = async (path, label) => {
+    if (!window.confirm(`Delete this ${label.toLowerCase()}?`)) return;
     try {
       await api(path, { method: 'DELETE' });
       notify(`${label} deleted.`);
@@ -180,7 +236,8 @@ export function Shifts({ user, notify }) {
       </div>
 
       <section className="panel">
-        {tab === 'shifts' && (
+        {loading && <div className="empty-state">Loading...</div>}
+        {!loading && tab === 'shifts' && (
           <div className="table-scroll">
             <table className="table">
               <thead>
@@ -211,14 +268,23 @@ export function Shifts({ user, notify }) {
                     <td className="num">{s.assigned_count}</td>
                     {canManage && (
                       <td className="num">
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title="Delete shift"
-                          onClick={() => removeItem(`/api/shifts/${s.id}`, 'Shift')}
-                        >
-                          <Trash2 size={15} />
-                        </button>
+                        <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setEditItem({ kind: 'shift', data: s })}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="Delete shift"
+                            onClick={() => removeItem(`/api/shifts/${s.id}`, 'Shift')}
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -228,7 +294,7 @@ export function Shifts({ user, notify }) {
           </div>
         )}
 
-        {tab === 'assignments' && (
+        {!loading && tab === 'assignments' && (
           <div className="table-scroll">
             <table className="table">
               <thead>
@@ -253,16 +319,25 @@ export function Shifts({ user, notify }) {
                     <td className="tabular">{a.end_date ? formatDate(a.end_date) : 'Ongoing'}</td>
                     {canManage && (
                       <td className="num">
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title="Remove assignment"
-                          onClick={() =>
-                            removeItem(`/api/employee-shifts/${a.id}`, 'Assignment')
-                          }
-                        >
-                          <Trash2 size={15} />
-                        </button>
+                        <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setEditItem({ kind: 'assign', data: a })}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="Remove assignment"
+                            onClick={() =>
+                              removeItem(`/api/employee-shifts/${a.id}`, 'Assignment')
+                            }
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -272,7 +347,7 @@ export function Shifts({ user, notify }) {
           </div>
         )}
 
-        {tab === 'calendar' && (
+        {!loading && tab === 'calendar' && (
           <div className="table-scroll">
             <table className="table">
               <thead>
@@ -296,14 +371,23 @@ export function Shifts({ user, notify }) {
                     </td>
                     {canManage && (
                       <td className="num">
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title="Delete calendar day"
-                          onClick={() => removeItem(`/api/calendar/${d.day}`, 'Calendar day')}
-                        >
-                          <Trash2 size={15} />
-                        </button>
+                        <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setEditItem({ kind: 'calendar', data: d })}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="Delete calendar day"
+                            onClick={() => removeItem(`/api/calendar/${d.day}`, 'Calendar day')}
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -365,13 +449,7 @@ export function Shifts({ user, notify }) {
             <div className="form-grid">
               <div className="field full">
                 <label htmlFor="a-emp">Employee</label>
-                <select id="a-emp" name="employee_id" className="select" required>
-                  {employees.map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.name}
-                    </option>
-                  ))}
-                </select>
+                <EmployeeSelect id="a-emp" employees={employees} />
               </div>
               <div className="field full">
                 <label htmlFor="a-shift">Shift</label>
@@ -438,6 +516,108 @@ export function Shifts({ user, notify }) {
               <button type="submit" className="btn btn-primary" disabled={saving}>
                 Save day
               </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {editItem?.kind === 'shift' && (
+        <Modal title={`Edit shift — ${editItem.data.name}`} onClose={() => setEditItem(null)}>
+          <form onSubmit={handleUpdateItem}>
+            <div className="form-grid">
+              <div className="field full">
+                <label htmlFor="es-name">Shift name</label>
+                <input id="es-name" name="name" className="input" defaultValue={editItem.data.name} required />
+              </div>
+              <div className="field">
+                <label htmlFor="es-start">Start time</label>
+                <input id="es-start" name="start_time" type="time" className="input" defaultValue={editItem.data.start_time.slice(0, 5)} required />
+              </div>
+              <div className="field">
+                <label htmlFor="es-end">End time</label>
+                <input id="es-end" name="end_time" type="time" className="input" defaultValue={editItem.data.end_time.slice(0, 5)} required />
+              </div>
+              <div className="field">
+                <label htmlFor="es-bstart">Break start</label>
+                <input id="es-bstart" name="break_start" type="time" className="input" defaultValue={editItem.data.break_start ? editItem.data.break_start.slice(0, 5) : ''} />
+              </div>
+              <div className="field">
+                <label htmlFor="es-bend">Break end</label>
+                <input id="es-bend" name="break_end" type="time" className="input" defaultValue={editItem.data.break_end ? editItem.data.break_end.slice(0, 5) : ''} />
+              </div>
+              <div className="field">
+                <label htmlFor="es-grace">Late grace (minutes)</label>
+                <input id="es-grace" name="grace_period" type="number" className="input" defaultValue={editItem.data.grace_period} />
+              </div>
+              <div className="field">
+                <label htmlFor="es-otgrace">Overtime grace (minutes)</label>
+                <input id="es-otgrace" name="overtime_grace" type="number" className="input" defaultValue={editItem.data.overtime_grace} />
+              </div>
+            </div>
+            <div className="form-actions">
+              <button type="button" className="btn" onClick={() => setEditItem(null)}>Cancel</button>
+              <button type="submit" className="btn btn-primary" disabled={saving}>Save changes</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {editItem?.kind === 'assign' && (
+        <Modal title={`Edit assignment — ${editItem.data.employee_name}`} onClose={() => setEditItem(null)}>
+          <form onSubmit={handleUpdateItem}>
+            <div className="form-grid">
+              <div className="field full">
+                <label htmlFor="ea-shift">Shift</label>
+                <select id="ea-shift" name="shift_id" className="select" defaultValue={String(editItem.data.shift_id)} required>
+                  {shifts.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({formatTime(s.start_time)} – {formatTime(s.end_time)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="ea-start">Effective from</label>
+                <input id="ea-start" name="start_date" type="date" className="input" defaultValue={editItem.data.start_date} required />
+              </div>
+              <div className="field">
+                <label htmlFor="ea-end">Effective to (optional)</label>
+                <input id="ea-end" name="end_date" type="date" className="input" defaultValue={editItem.data.end_date || ''} />
+              </div>
+            </div>
+            <div className="form-actions">
+              <button type="button" className="btn" onClick={() => setEditItem(null)}>Cancel</button>
+              <button type="submit" className="btn btn-primary" disabled={saving}>Save changes</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {editItem?.kind === 'calendar' && (
+        <Modal title={`Edit calendar day — ${formatDate(editItem.data.day)}`} onClose={() => setEditItem(null)}>
+          <form onSubmit={handleUpdateItem}>
+            <div className="form-grid">
+              <div className="field full">
+                <label htmlFor="ec-name">Label</label>
+                <input id="ec-name" name="name" className="input" defaultValue={editItem.data.name || ''} />
+              </div>
+              <div className="field">
+                <label htmlFor="ec-work">Workday</label>
+                <select id="ec-work" name="is_workday" className="select" defaultValue={String(editItem.data.is_workday)}>
+                  <option value="0">Non-working day</option>
+                  <option value="1">Working day</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="ec-hol">Holiday</label>
+                <select id="ec-hol" name="is_holiday" className="select" defaultValue={String(editItem.data.is_holiday)}>
+                  <option value="1">Yes</option>
+                  <option value="0">No</option>
+                </select>
+              </div>
+            </div>
+            <div className="form-actions">
+              <button type="button" className="btn" onClick={() => setEditItem(null)}>Cancel</button>
+              <button type="submit" className="btn btn-primary" disabled={saving}>Save changes</button>
             </div>
           </form>
         </Modal>

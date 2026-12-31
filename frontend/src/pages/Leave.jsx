@@ -3,6 +3,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatDate, todayISO } from '../lib/format';
 import { StatusPill } from '../components/StatusPill';
+import { EmployeeSelect } from '../components/EmployeeSelect';
 import { Modal } from '../components/Modal';
 
 export function Leave({ user, notify }) {
@@ -11,6 +12,7 @@ export function Leave({ user, notify }) {
   const [statusFilter, setStatusFilter] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   const canManage = user.role === 'admin' || user.role === 'hr';
 
@@ -25,6 +27,8 @@ export function Leave({ user, notify }) {
       setEmployees(empRes.employees || []);
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setLoading(false);
     }
   }, [statusFilter, notify]);
 
@@ -71,6 +75,7 @@ export function Leave({ user, notify }) {
   };
 
   const handleDelete = async (id) => {
+    if (!window.confirm('Delete this leave request?')) return;
     try {
       await api(`/api/leave/${id}`, { method: 'DELETE' });
       notify('Leave request deleted.');
@@ -117,7 +122,9 @@ export function Leave({ user, notify }) {
           <div className="panel-sub tabular">{requests.length} requests</div>
         </div>
 
-        {requests.length === 0 ? (
+        {loading ? (
+          <div className="empty-state">Loading...</div>
+        ) : requests.length === 0 ? (
           <div className="empty-state">
             <div className="empty-title">No leave requests</div>
             Submit a new leave request using the button above.
@@ -194,13 +201,7 @@ export function Leave({ user, notify }) {
             <div className="form-grid">
               <div className="field full">
                 <label htmlFor="lv-emp">Employee</label>
-                <select id="lv-emp" name="employee_id" className="select" required>
-                  {employees.map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.name}
-                    </option>
-                  ))}
-                </select>
+                <EmployeeSelect id="lv-emp" employees={employees} />
               </div>
               <div className="field">
                 <label htmlFor="lv-from">Start date</label>

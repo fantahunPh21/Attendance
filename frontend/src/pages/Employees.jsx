@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
 import { api } from '../lib/api';
-import { formatCurrency } from '../lib/format';
+import { daysAgoISO, formatCurrency, formatDate, formatMinutes, formatTime, todayISO } from '../lib/format';
 import { StatusPill } from '../components/StatusPill';
 import { Modal } from '../components/Modal';
 
@@ -14,7 +14,34 @@ export function Employees({ user, notify }) {
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(null);
   const [creating, setCreating] = useState(false);
+  const [historyEmp, setHistoryEmp] = useState(null);
+  const [historyDetail, setHistoryDetail] = useState(null);
+  const [historyRows, setHistoryRows] = useState([]);
+  const [historyFrom, setHistoryFrom] = useState(daysAgoISO(29));
+  const [historyTo, setHistoryTo] = useState(todayISO());
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const loadHistory = useCallback(async (emp, fromDate, toDate) => {
+    setHistoryLoading(true);
+    try {
+      const [detailRes, attRes] = await Promise.all([
+        api(`/api/employees/${emp.id}`),
+        api(`/api/employees/${emp.id}/attendance?from=${fromDate}&to=${toDate}`),
+      ]);
+      setHistoryDetail(detailRes.employee || emp);
+      setHistoryRows(attRes.records || []);
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [notify]);
+
+  const openHistory = (emp) => {
+    setHistoryEmp(emp);
+    loadHistory(emp, historyFrom, historyTo);
+  };
 
   const canManage = user.role === 'admin' || user.role === 'hr';
 
@@ -102,6 +129,7 @@ export function Employees({ user, notify }) {
 
   const handleDeactivate = async () => {
     if (!editing) return;
+    if (!window.confirm(`Deactivate ${editing.name}? They will be left out of attendance and payroll.`)) return;
     setSaving(true);
     try {
       await api(`/api/employees/${editing.id}`, { method: 'DELETE' });
@@ -192,9 +220,9 @@ export function Employees({ user, notify }) {
                   <th>Badge code</th>
                   <th>Department</th>
                   <th>Pay type</th>
-                  <th className="num">Rate / salary</th>
+                  {canManage && <th className="num">Rate / salary</th>}
                   <th>Status</th>
-                  {canManage && <th />}
+                  <th />
                 </tr>
               </thead>
               <tbody>
@@ -209,32 +237,43 @@ export function Employees({ user, notify }) {
                     <td className="mono">{emp.zk_userid || '—'}</td>
                     <td>{emp.department_name || 'Unassigned'}</td>
                     <td style={{ textTransform: 'capitalize' }}>{emp.pay_type}</td>
-                    <td className="num">
-                      {emp.pay_type === 'hourly'
-                        ? emp.hourly_rate != null
-                          ? `${formatCurrency(emp.hourly_rate)}/hr`
-                          : '—'
-                        : emp.salary != null
-                          ? formatCurrency(emp.salary)
-                          : '—'}
-                    </td>
+                    {canManage && (
+                      <td className="num">
+                        {emp.pay_type === 'hourly'
+                          ? emp.hourly_rate != null
+                            ? `${formatCurrency(emp.hourly_rate)}/hr`
+                            : '—'
+                          : emp.salary != null
+                            ? formatCurrency(emp.salary)
+                            : '—'}
+                      </td>
+                    )}
                     <td>
                       <StatusPill
                         status={emp.active ? 'active' : 'inactive'}
                         label={emp.active ? 'Active' : 'Inactive'}
                       />
                     </td>
-                    {canManage && (
-                      <td className="num">
+                    <td className="num">
+                      <div style={{ display: 'inline-flex', gap: 6 }}>
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => setEditing(emp)}
+                          onClick={() => openHistory(emp)}
                         >
-                          Edit
+                          History
                         </button>
-                      </td>
-                    )}
+                        {canManage && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setEditing(emp)}
+                          >
+                            Edit
+                          </button>
+                        )}
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -430,6 +469,74 @@ export function Employees({ user, notify }) {
               </div>
             </div>
           </form>
+        </Modal>
+      )}
+      {historyEmp && (
+        <Modal
+          title={`${historyDetail?.name || historyEmp.name} — attendance`}
+          drawer
+          onClose={() => setHistoryEmp(null)}
+        >
+          <div className="row-secondary" style={{ marginBottom: 14 }}>
+            Badge <span className="mono">{historyDetail?.zk_userid || '—'}</span>
+            {historyDetail?.department_name ? ` · ${historyDetail.department_name}` : ''}
+            {historyDetail?.zk_uid ? ` · UID ${historyDetail.zk_uid}` : ''}
+          </div>
+          <div className="toolbar" style={{ marginBottom: 14 }}>
+            <input
+              type="date"
+              className="input"
+              aria-label="History from"
+              value={historyFrom}
+              onChange={(e) => {
+                setHistoryFrom(e.target.value);
+                loadHistory(historyEmp, e.target.value, historyTo);
+              }}
+            />
+            <span className="row-secondary">to</span>
+            <input
+              type="date"
+              className="input"
+              aria-label="History to"
+              value={historyTo}
+              onChange={(e) => {
+                setHistoryTo(e.target.value);
+                loadHistory(historyEmp, historyFrom, e.target.value);
+              }}
+            />
+          </div>
+          {historyLoading ? (
+            <div className="empty-state">Loading attendance history...</div>
+          ) : historyRows.length === 0 ? (
+            <div className="empty-state">No attendance records in this date range.</div>
+          ) : (
+            <div className="table-scroll">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>In</th>
+                    <th>Out</th>
+                    <th className="num">Worked</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...historyRows].reverse().map((r) => (
+                    <tr key={r.id}>
+                      <td className="tabular">{formatDate(r.work_date)}</td>
+                      <td className="tabular">{formatTime(r.check_in)}</td>
+                      <td className="tabular">{formatTime(r.check_out)}</td>
+                      <td className="num">{formatMinutes(r.worked_minutes)}</td>
+                      <td>
+                        <StatusPill status={r.status} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </Modal>
       )}
     </>

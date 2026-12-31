@@ -100,7 +100,12 @@ async function liveRequest(path, options = {}) {
 
   if (!res.ok) {
     const msg = data.message || data.error || `Request failed (${res.status})`;
-    const err = new Error(msg);
+    // An expired or revoked token: send the user back to sign-in.
+    if (res.status === 401 && path !== '/api/auth/login') {
+      clearSession();
+      window.dispatchEvent(new Event('rollcall:session-expired'));
+    }
+    const err = new Error(res.status === 401 && path !== '/api/auth/login' ? 'Your session expired. Sign in again.' : msg);
     err.status = res.status;
     err.code = data.error;
     throw err;
@@ -123,6 +128,45 @@ async function demoRequest(path, options = {}) {
 
   if (pathname === '/api/health') {
     return { status: 'ok', time: new Date().toISOString() };
+  }
+
+  if (pathname === '/api/auth/me') {
+    return { user: getSession()?.user || { id: 1, username: 'demo.admin', name: 'Tigist Wolde', role: 'admin', status: 'active' } };
+  }
+
+  if (pathname === '/api/auth/password') {
+    return { status: 'updated' };
+  }
+
+  if (!db.appUsers) {
+    db.appUsers = [
+      { id: 1, username: 'demo.admin', name: 'Tigist Wolde', role: 'admin', status: 'active', employee_id: 8, employee_name: 'Tigist Wolde', last_login_at: '2026-12-31 09:00:00' },
+      { id: 2, username: 'hruser', name: 'Selamawit Tadesse', role: 'hr', status: 'active', employee_id: 2, employee_name: 'Selamawit Tadesse', last_login_at: '2026-12-30 16:40:00' },
+      { id: 3, username: 'dawit.m', name: 'Dawit Mekonnen', role: 'user', status: 'pending', employee_id: 3, employee_name: 'Dawit Mekonnen', last_login_at: null },
+    ];
+  }
+  if (pathname === '/api/users' && method === 'GET') {
+    const st = params.get('status');
+    return { users: st ? db.appUsers.filter((u) => u.status === st) : db.appUsers };
+  }
+  if (pathname === '/api/users' && method === 'POST') {
+    const emp = db.employees.find((e) => e.id === Number(body.employee_id));
+    const u = { id: Date.now(), username: body.username, name: body.name || body.username, role: body.role || 'user', status: body.status || 'active', employee_id: body.employee_id || null, employee_name: emp?.name || null, last_login_at: null };
+    db.appUsers.push(u);
+    return { user: u };
+  }
+  const appUserMatch = pathname.match(/^\/api\/users\/(\d+)$/);
+  if (appUserMatch && method === 'PATCH') {
+    const id = Number(appUserMatch[1]);
+    const idx = db.appUsers.findIndex((u) => u.id === id);
+    if (idx === -1) throw new Error('User not found');
+    const emp = body.employee_id ? db.employees.find((e) => e.id === Number(body.employee_id)) : null;
+    db.appUsers[idx] = { ...db.appUsers[idx], ...body, employee_name: body.employee_id !== undefined ? emp?.name || null : db.appUsers[idx].employee_name };
+    return { user: db.appUsers[idx] };
+  }
+  if (appUserMatch && method === 'DELETE') {
+    db.appUsers = db.appUsers.filter((u) => u.id !== Number(appUserMatch[1]));
+    return { status: 'deleted' };
   }
 
   if (pathname === '/api/auth/logout') {
@@ -356,7 +400,8 @@ async function demoRequest(path, options = {}) {
       if (empId && String(l.employee_id) !== empId) return false;
       return true;
     });
-    return { records: records.slice(0, 200) };
+    const offset = Number(params.get('offset') || 0);
+    return { records: records.slice(offset, offset + Number(params.get('limit') || 200)) };
   }
 
   if (pathname === '/api/corrections' && method === 'GET') {
@@ -383,10 +428,31 @@ async function demoRequest(path, options = {}) {
     return { status: 'saved' };
   }
   const corrMatch = pathname.match(/^\/api\/corrections\/(\d+)$/);
+  if (corrMatch && method === 'PATCH') {
+    const id = Number(corrMatch[1]);
+    const idx = db.corrections.findIndex((c) => c.id === id);
+    if (idx === -1) throw new Error('Correction not found');
+    db.corrections[idx] = { ...db.corrections[idx], ...body };
+    return { status: 'updated' };
+  }
   if (corrMatch && method === 'DELETE') {
     const id = Number(corrMatch[1]);
     db.corrections = db.corrections.filter((c) => c.id !== id);
     return { status: 'deleted' };
+  }
+
+  const empAttMatch = pathname.match(/^\/api\/employees\/(\d+)\/attendance$/);
+  if (empAttMatch && method === 'GET') {
+    const empId = Number(empAttMatch[1]);
+    const from = params.get('from');
+    const to = params.get('to');
+    const records = db.attendance.filter((r) => {
+      if (r.employee_id !== empId) return false;
+      if (from && r.work_date < from) return false;
+      if (to && r.work_date > to) return false;
+      return true;
+    });
+    return { employee_id: empId, records };
   }
 
   if (pathname === '/api/leave' && method === 'GET') {
@@ -481,6 +547,56 @@ async function demoRequest(path, options = {}) {
     return { status: 'approved' };
   }
 
+  if (!db.devices) {
+    db.devices = [
+      { id: 1, name: 'Primary BioTime Server', source_type: 'biotime', host: 'http://192.168.0.16', port: 81, timeout: 30, username: 'admin', has_password: true, location: 'Server room', active: 1, last_synced_at: '2026-12-31 09:06:03' },
+      { id: 2, name: 'iFace990 Plus Terminal', source_type: 'device', host: '192.168.1.201', port: 4370, timeout: 30, username: null, has_password: false, location: 'Main entrance', active: 1, last_synced_at: null },
+    ];
+  }
+  if (pathname === '/api/devices' && method === 'GET') {
+    return { devices: db.devices };
+  }
+  if (pathname === '/api/devices' && method === 'POST') {
+    const dev = { id: Date.now(), ...body, active: Number(body.active ?? 1), has_password: Boolean(body.password), last_synced_at: null };
+    db.devices.push(dev);
+    return { device: dev };
+  }
+  const devMatch = pathname.match(/^\/api\/devices\/(\d+)$/);
+  if (devMatch && method === 'PATCH') {
+    const id = Number(devMatch[1]);
+    const idx = db.devices.findIndex((d) => d.id === id);
+    if (idx === -1) throw new Error('Device not found');
+    db.devices[idx] = { ...db.devices[idx], ...body, has_password: body.password ? true : db.devices[idx].has_password };
+    return { device: db.devices[idx] };
+  }
+  if (devMatch && method === 'DELETE') {
+    db.devices = db.devices.filter((d) => d.id !== Number(devMatch[1]));
+    return { status: 'deleted' };
+  }
+  const devTestMatch = pathname.match(/^\/api\/devices\/(\d+)\/test$/);
+  if (devTestMatch && method === 'POST') {
+    return { reachable: true, source: 'device', latency_ms: 18, message: 'Demo connection OK.' };
+  }
+  const devSyncMatch = pathname.match(/^\/api\/devices\/(\d+)\/sync$/);
+  if (devSyncMatch && method === 'POST') {
+    const id = Number(devSyncMatch[1]);
+    const dev = db.devices.find((d) => d.id === id);
+    if (dev) dev.last_synced_at = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    return { device_id: id, device: dev, source: dev?.source_type || 'device', sync: { employees: 11, attendance: 3 } };
+  }
+
+  const fpMatch = pathname.match(/^\/api\/device\/users\/(\d+)\/fingerprints$/);
+  if (fpMatch) {
+    if (method === 'GET') return { uid: Number(fpMatch[1]), fingerprints: { 0: 'ZGVtbw==' } };
+    if (method === 'POST') return { uid: Number(fpMatch[1]), finger: Number(body.finger), enrolled: true };
+    if (method === 'DELETE') return { uid: Number(fpMatch[1]), removed: true };
+  }
+  const fcMatch = pathname.match(/^\/api\/device\/users\/(\d+)\/faces$/);
+  if (fcMatch) {
+    if (method === 'GET') return { uid: Number(fcMatch[1]), faces: { 0: { size: 1240, quality: 92 } } };
+    if (method === 'POST') return { uid: Number(fcMatch[1]), enrolled: true };
+  }
+
   if (pathname === '/api/device/users' && method === 'GET') {
     return { users: db.deviceUsers };
   }
@@ -510,14 +626,8 @@ async function demoRequest(path, options = {}) {
   }
   if (pathname === '/api/device/sync' && method === 'POST') {
     return {
-      source: 'biotime',
-      sync: {
-        employees_seen: 12,
-        punches_fetched: 24,
-        imported: 3,
-        duplicates_skipped: 21,
-        skipped_unmatched: 0,
-      },
+      source: 'device',
+      sync: { employees: 11, attendance: 3 },
     };
   }
 
@@ -535,6 +645,13 @@ export async function login(username, password) {
   });
   saveSession(res.user, res.user.token, 'live');
   return res.user;
+}
+
+export async function register(username, password, name) {
+  return liveRequest('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ username, password, name }),
+  });
 }
 
 export async function logout() {

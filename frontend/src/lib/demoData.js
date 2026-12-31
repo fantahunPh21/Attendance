@@ -1,7 +1,8 @@
+import { toISODate } from './format';
 function isoOffset(daysOffset) {
   const d = new Date();
   d.setDate(d.getDate() + daysOffset);
-  return d.toISOString().slice(0, 10);
+  return toISODate(d);
 }
 
 export function createDemoStore() {

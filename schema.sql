@@ -184,10 +184,17 @@ CREATE TABLE IF NOT EXISTS admin_users (
     password_hash   VARCHAR(255) NOT NULL,
     name            VARCHAR(100) DEFAULT NULL,
     role            ENUM('admin','hr','user') DEFAULT 'user',
+    status          ENUM('pending','active','disabled') NOT NULL DEFAULT 'active',
+    employee_id     INT DEFAULT NULL,
+    last_login_at   DATETIME DEFAULT NULL,
     token           VARCHAR(64) DEFAULT NULL,
     token_expires_at DATETIME DEFAULT NULL,
     created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    KEY idx_token (token)
+    KEY idx_token (token),
+    KEY idx_status (status),
+    CONSTRAINT fk_admin_user_employee
+        FOREIGN KEY (employee_id) REFERENCES employees(id)
+        ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 -- Manual overrides for attendance. process_daily_attendance.php picks these up
@@ -203,4 +210,21 @@ CREATE TABLE IF NOT EXISTS attendance_corrections (
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uniq_emp_day (employee_id, work_date),
     CONSTRAINT fk_corr_employee FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- Registered biometric terminals and BioTime servers (multi-machine support).
+CREATE TABLE IF NOT EXISTS devices (
+    id             INT AUTO_INCREMENT PRIMARY KEY,
+    name           VARCHAR(100) NOT NULL,
+    source_type    ENUM('device','biotime') NOT NULL DEFAULT 'device',
+    host           VARCHAR(255) NOT NULL,
+    port           INT NOT NULL DEFAULT 4370,
+    timeout        INT NOT NULL DEFAULT 30,
+    username       VARCHAR(100) DEFAULT NULL,
+    password       VARCHAR(255) DEFAULT NULL,
+    location       VARCHAR(150) DEFAULT NULL,
+    active         TINYINT(1) NOT NULL DEFAULT 1,
+    last_synced_at DATETIME DEFAULT NULL,
+    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
