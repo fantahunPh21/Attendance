@@ -1,0 +1,1238 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * api/index.php — REST API for the React frontend.
+ *
+ * Run:
+ *   php -S 127.0.0.1:8000 api/index.php
+ *   (or point Apache/nginx at the project dir, API lives at /api/...)
+ *
+ * Auth: everything except /api/health and /api/auth/login requires
+ *   Authorization: Bearer <token>   (token from POST /api/auth/login).
+ * Role-gated writes (employees, shifts, calendar, corrections, device,
+ * payroll) require admin/hr roles. See index.php routes.
+ *
+ * Endpoints (see README section "REST API" for the full table):
+ *   POST   /api/auth/login
+ *   POST   /api/auth/logout
+ *   GET    /api/departments, /api/shifts, /api/health
+ *   CRUD   /api/employees, /api/employees/{id}
+ *   ...    /api/shifts/{id}, /api/employee-shifts, /api/calendar,
+ *          /api/leave, /api/leave/{id}, /api/corrections,
+ *          /api/attendance, /api/attendance/logs,
+ *          /api/employees/{id}/attendance,
+ *          /api/payroll/runs, /api/payroll/runs/{id},
+ *          /api/payroll/runs/{id}/approve,
+ *          /api/device/* (enrollment + sync),
+ *          /api/dashboard
+ */
+
+require __DIR__ . '/../vendor/autoload.php';
+require __DIR__ . '/../Database.php';
+
+use Jmrashed\Zkteco\Lib\ZKTeco;
+use App\AttendanceService;
+use App\BioTimeSyncService;
+use App\Auth;
+use App\Device;
+use App\Json;
+use App\PayrollService;
+use App\SyncService;
+
+Json::cors();
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+try {
+    $config = require __DIR__ . '/../config.php';
+    $db     = Database::connect($config['database']);
+} catch (Throwable $e) {
+    Json::out(['error' => 'bootstrap_failed', 'message' => $e->getMessage()], 500);
+}
+
+$method = $_SERVER['REQUEST_METHOD'];
+$path   = rtrim((string) parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH), '/');
+if ($path === '') {
+    $path = '/';
+}
+
+// ---------------------------------------------------------------------------
+// Auth guard. Only these paths are public.
+// ---------------------------------------------------------------------------
+$PUBLIC_PATHS = ['/api/health', '/api/auth/login'];
+$GLOBALS['_auth_user'] = null;
+
+if (!in_array($path, $PUBLIC_PATHS, true)) {
+    $user = Auth::authenticate($db);
+    if (!$user) {
+        Json::out(['error' => 'unauthorized'], 401);
+    }
+    $GLOBALS['_auth_user'] = $user;
+}
+
+function currentUser(): ?array
+{
+    return $GLOBALS['_auth_user'];
+}
+
+function requireRole(array $roles): void
+{
+    $u = currentUser();
+    if (!$u || !in_array($u['role'], $roles, true)) {
+        Json::out(['error' => 'forbidden', 'required_roles' => $roles], 403);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers.
+// ---------------------------------------------------------------------------
+function castEmployee(array $r): array
+{
+    foreach (['id', 'zk_uid', 'department_id', 'role', 'active'] as $f) {
+        if (array_key_exists($f, $r)) {
+            $r[$f] = (int) $r[$f];
+        }
+    }
+    foreach (['hourly_rate', 'salary'] as $f) {
+        if (array_key_exists($f, $r) && $r[$f] !== null) {
+            $r[$f] = (float) $r[$f];
+        }
+    }
+    return $r;
+}
+
+function castDaily(array $r): array
+{
+    foreach (['id', 'employee_id', 'shift_id', 'is_workday', 'is_holiday',
+              'late_minutes', 'early_leave_minutes', 'worked_minutes', 'overtime_minutes'] as $f) {
+        if (array_key_exists($f, $r)) {
+            $r[$f] = (int) $r[$f];
+        }
+    }
+    if (array_key_exists('absent_days', $r) && $r['absent_days'] !== null) {
+        $r['absent_days'] = (float) $r['absent_days'];
+    }
+    return $r;
+}
+
+function findEmployee(PDO $db, int $id): ?array
+{
+    $stmt = $db->prepare(
+        'SELECT e.*, d.name AS department_name
+         FROM employees e
+         LEFT JOIN departments d ON d.id = e.department_id
+         WHERE e.id = :id'
+    );
+    $stmt->execute(['id' => $id]);
+    $row = $stmt->fetch();
+    return $row ? castEmployee($row) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Device helpers.
+// ---------------------------------------------------------------------------
+function deviceConnect(array $config): ZKTeco
+{
+    return Device::connect($config);
+}
+
+function withDevice(array $config, callable $fn)
+{
+    $zk = deviceConnect($config);
+    try {
+        return $fn($zk);
+    } finally {
+        $zk->disableDevice();
+        $zk->disconnect();
+    }
+}
+
+function deviceError(Throwable $e): void
+{
+    Json::out(['error' => 'device_error', 'message' => $e->getMessage()], 503);
+}
+
+// ---------------------------------------------------------------------------
+// Routes.
+// ---------------------------------------------------------------------------
+$routes = [
+
+    // ------------------------------------------------------------------ health
+    ['GET', '#^/api/health$#', function () {
+        Json::out(['status' => 'ok', 'time' => date('Y-m-d H:i:s')]);
+    }],
+
+    // ------------------------------------------------------------------ auth
+    ['POST', '#^/api/auth/login$#', function () use ($db) {
+        $b = Json::body();
+        $user = Auth::login($db, (string) ($b['username'] ?? ''), (string) ($b['password'] ?? ''));
+        if (!$user) {
+            Json::out(['error' => 'invalid_credentials'], 401);
+        }
+        Json::out(['user' => $user]);
+    }],
+
+    ['POST', '#^/api/auth/logout$#', function () use ($db) {
+        $header = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
+        $token = preg_match('/^Bearer\s+(\S+)$/i', $header, $m) ? $m[1] : null;
+        if ($token) {
+            Auth::logout($db, $token);
+        }
+        Json::out(['status' => 'ok']);
+    }],
+
+    // ------------------------------------------------------------- departments
+    ['GET', '#^/api/departments$#', function () use ($db) {
+        $rows = $db->query(
+            'SELECT d.id, d.name,
+                (SELECT COUNT(*) FROM employees e WHERE e.department_id = d.id) AS employee_count
+             FROM departments d ORDER BY d.name'
+        )->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['employee_count'] = (int) $r['employee_count'];
+        }
+        Json::out(['departments' => $rows]);
+    }],
+
+    // -------------------------------------------------------------- employees
+    ['GET', '#^/api/employees$#', function () use ($db) {
+        requireRole(['admin', 'hr', 'user']);
+        $where  = [];
+        $params = [];
+        $q      = $_GET['q'] ?? null;
+        $dept   = $_GET['department_id'] ?? null;
+        $active = $_GET['active'] ?? null;
+
+        if ($q !== null && $q !== '') {
+            $where[] = '(e.name LIKE :q OR e.employee_no LIKE :q OR e.zk_userid LIKE :q)';
+            $params['q'] = '%' . substr($q, 0, 50) . '%';
+        }
+        if ($dept !== null && $dept !== '') {
+            $where[] = 'e.department_id = :dept';
+            $params['dept'] = (int) $dept;
+        }
+        if ($active !== null && $active !== '') {
+            $where[] = 'e.active = :active';
+            $params['active'] = ($active === '1' || $active === 'true') ? 1 : 0;
+        }
+
+        $sql = 'SELECT e.*, d.name AS department_name
+                FROM employees e
+                LEFT JOIN departments d ON d.id = e.department_id';
+        if ($where) {
+            $sql .= ' WHERE ' . implode(' AND ', $where);
+        }
+        $sql .= ' ORDER BY e.name ASC';
+
+        $stmt = $db->prepare($sql);
+        $stmt->execute($params);
+        Json::out(['employees' => array_map('castEmployee', $stmt->fetchAll())]);
+    }],
+
+    ['POST', '#^/api/employees$#', function () use ($db) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $name = trim((string) ($b['name'] ?? ''));
+        if ($name === '') {
+            Json::out(['error' => 'name_required'], 422);
+        }
+        $zkUid = isset($b['zk_uid']) ? (int) $b['zk_uid'] : null;
+        $zkUserid = $b['zk_userid'] ?? null;
+
+        $stmt = $db->prepare(
+            'INSERT INTO employees (zk_uid, zk_userid, name, card_no, employee_no, department_id,
+                                    employment_date, pay_type, hourly_rate, salary, active)
+             VALUES (:zk_uid, :zk_userid, :name, :card_no, :employee_no, :department_id,
+                     :employment_date, :pay_type, :hourly_rate, :salary, :active)'
+        );
+        try {
+            $stmt->execute([
+                'zk_uid'          => $zkUid,
+                'zk_userid'       => $zkUserid,
+                'name'            => $name,
+                'card_no'         => $b['card_no'] ?? null,
+                'employee_no'     => $b['employee_no'] ?? null,
+                'department_id'   => $b['department_id'] ?? null,
+                'employment_date' => $b['employment_date'] ?? null,
+                'pay_type'        => $b['pay_type'] ?? 'salary',
+                'hourly_rate'     => $b['hourly_rate'] ?? null,
+                'salary'          => $b['salary'] ?? null,
+                'active'          => array_key_exists('active', $b) ? (int) $b['active'] : 1,
+            ]);
+        } catch (PDOException $e) {
+            if (str_contains($e->getMessage(), 'Duplicate')) {
+                Json::out(['error' => 'duplicate_zk_uid_or_userid'], 409);
+            }
+            throw $e;
+        }
+        Json::out(['employee' => findEmployee($db, (int) $db->lastInsertId())], 201);
+    }],
+
+    ['GET', '#^/api/employees/(\d+)$#', function ($m) use ($db) {
+        $emp = findEmployee($db, (int) $m[1]);
+        if (!$emp) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        Json::out(['employee' => $emp]);
+    }],
+
+    ['PATCH', '#^/api/employees/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $emp = findEmployee($db, (int) $m[1]);
+        if (!$emp) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+
+        $body = Json::body();
+        $allowed = ['zk_userid', 'employee_no', 'department_id', 'employment_date',
+                    'pay_type', 'hourly_rate', 'salary', 'active'];
+        $set = [];
+        $params = [];
+        foreach ($allowed as $f) {
+            if (!array_key_exists($f, $body)) {
+                continue;
+            }
+            if ($f === 'pay_type' && !in_array($body[$f], ['hourly', 'salary'], true)) {
+                Json::out(['error' => 'invalid_pay_type'], 422);
+            }
+            $set[]    = "$f = :$f";
+            $params[$f] = $body[$f];
+        }
+        if (array_key_exists('name', $body) && trim((string) $body['name']) !== '') {
+            $set[] = 'name = :emp_name';
+            $params['emp_name'] = trim((string) $body['name']);
+        }
+
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+        $db->prepare('UPDATE employees SET ' . implode(', ', $set) . ' WHERE id = :id')
+           ->execute($params + ['id' => (int) $m[1]]);
+
+        Json::out(['employee' => findEmployee($db, (int) $m[1])]);
+    }],
+
+    // Soft delete (deactivate) - keeps FK references intact.
+    ['DELETE', '#^/api/employees/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        if (!findEmployee($db, (int) $m[1])) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        $db->prepare('UPDATE employees SET active = 0 WHERE id = :id')->execute(['id' => (int) $m[1]]);
+        Json::out(['status' => 'deactivated']);
+    }],
+
+    // ---------------------------------------------------------------- shifts
+    ['GET', '#^/api/shifts$#', function () use ($db) {
+        $rows = $db->query(
+            'SELECT s.*,
+                (SELECT COUNT(*) FROM employee_shifts es WHERE es.shift_id = s.id) AS assigned_count
+             FROM shifts s
+             ORDER BY s.start_time'
+        )->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['grace_period'] = (int) $r['grace_period'];
+            $r['overtime_grace'] = (int) $r['overtime_grace'];
+            $r['active'] = (int) $r['active'];
+            $r['assigned_count'] = (int) $r['assigned_count'];
+        }
+        Json::out(['shifts' => $rows]);
+    }],
+
+    ['POST', '#^/api/shifts$#', function () use ($db) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $name = trim((string) ($b['name'] ?? ''));
+        $start = $b['start_time'] ?? null;
+        $end   = $b['end_time'] ?? null;
+        if ($name === '' || $start === null || $end === null) {
+            Json::out(['error' => 'name_start_end_required'], 422);
+        }
+        $stmt = $db->prepare(
+            'INSERT INTO shifts (name, start_time, end_time, break_start, break_end, grace_period, overtime_grace)
+             VALUES (:name, :start, :end, :bstart, :bend, :grace, :otgrace)'
+        );
+        $stmt->execute([
+            'name'    => $name,
+            'start'   => $start,
+            'end'     => $end,
+            'bstart'  => $b['break_start'] ?? null,
+            'bend'    => $b['break_end'] ?? null,
+            'grace'   => (int) ($b['grace_period'] ?? 0),
+            'otgrace' => (int) ($b['overtime_grace'] ?? 0),
+        ]);
+        Json::out(['id' => (int) $db->lastInsertId()], 201);
+    }],
+
+    ['PATCH', '#^/api/shifts/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $id = (int) $m[1];
+        $body = Json::body();
+        $allowed = ['name', 'start_time', 'end_time', 'break_start', 'break_end', 'grace_period', 'overtime_grace', 'active'];
+        $set = [];
+        $params = [];
+        foreach ($allowed as $f) {
+            if (array_key_exists($f, $body)) {
+                $set[] = "$f = :$f";
+                $params[$f] = $body[$f];
+            }
+        }
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+        $db->prepare('UPDATE shifts SET ' . implode(', ', $set) . ' WHERE id = :id')
+           ->execute($params + ['id' => $id]);
+        $found = $db->prepare('SELECT COUNT(*) FROM shifts WHERE id = :id');
+        $found->execute(['id' => $id]);
+        if ($found->fetchColumn() == 0) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        Json::out(['status' => 'updated']);
+    }],
+
+    ['DELETE', '#^/api/shifts/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $id = (int) $m[1];
+        $db->prepare('DELETE FROM shifts WHERE id = :id')->execute(['id' => $id]);
+        Json::out(['status' => 'deleted']);
+    }],
+
+    // ---------------------------------------------------------- employee-shifts
+    ['GET', '#^/api/employee-shifts$#', function () use ($db) {
+        $where  = [];
+        $params = [];
+        if (isset($_GET['employee_id']) && $_GET['employee_id'] !== '') {
+            $where[] = 'es.employee_id = :emp';
+            $params['emp'] = (int) $_GET['employee_id'];
+        }
+        if (isset($_GET['shift_id']) && $_GET['shift_id'] !== '') {
+            $where[] = 'es.shift_id = :shift';
+            $params['shift'] = (int) $_GET['shift_id'];
+        }
+        if (isset($_GET['date']) && $_GET['date'] !== '') {
+            $where[] = 'es.start_date <= :d AND (es.end_date IS NULL OR es.end_date >= :d)';
+            $params['d'] = $_GET['date'];
+        }
+        $sql = 'SELECT es.*, e.name AS employee_name, s.name AS shift_name, s.start_time, s.end_time
+                FROM employee_shifts es
+                JOIN employees e ON e.id = es.employee_id
+                JOIN shifts s ON s.id = es.shift_id';
+        if ($where) {
+            $sql .= ' WHERE ' . implode(' AND ', $where);
+        }
+        $sql .= ' ORDER BY es.start_date DESC';
+        $stmt = $db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['employee_id'] = (int) $r['employee_id'];
+            $r['shift_id'] = (int) $r['shift_id'];
+        }
+        Json::out(['employee_shifts' => $rows]);
+    }],
+
+    ['POST', '#^/api/employee-shifts$#', function () use ($db) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $emp  = (int) ($b['employee_id'] ?? 0);
+        $shft = (int) ($b['shift_id'] ?? 0);
+        $startDate = $b['start_date'] ?? date('Y-m-d');
+        if ($emp <= 0 || $shft <= 0) {
+            Json::out(['error' => 'employee_id_and_shift_id_required'], 422);
+        }
+        if (!findEmployee($db, $emp)) {
+            Json::out(['error' => 'employee_not_found'], 422);
+        }
+        $db->prepare(
+            'INSERT INTO employee_shifts (employee_id, shift_id, start_date, end_date)
+             VALUES (:emp, :shift, :start, :end)'
+        )->execute([
+            'emp'   => $emp,
+            'shift' => $shft,
+            'start' => $startDate,
+            'end'   => $b['end_date'] ?? null,
+        ]);
+        Json::out(['id' => (int) $db->lastInsertId()], 201);
+    }],
+
+    ['PATCH', '#^/api/employee-shifts/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $id = (int) $m[1];
+        $body = Json::body();
+        $set = [];
+        $params = [];
+        foreach (['shift_id', 'start_date', 'end_date'] as $f) {
+            if (array_key_exists($f, $body)) {
+                $set[] = "$f = :$f";
+                $params[$f] = $body[$f];
+            }
+        }
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+        $db->prepare('UPDATE employee_shifts SET ' . implode(', ', $set) . ' WHERE id = :id')
+           ->execute($params + ['id' => $id]);
+        Json::out(['status' => 'updated']);
+    }],
+
+    ['DELETE', '#^/api/employee-shifts/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $db->prepare('DELETE FROM employee_shifts WHERE id = :id')->execute(['id' => (int) $m[1]]);
+        Json::out(['status' => 'deleted']);
+    }],
+
+    // --------------------------------------------------------------- calendar
+    ['GET', '#^/api/calendar$#', function () use ($db) {
+        $from = $_GET['from'] ?? date('Y-m-d', strtotime('-30 days'));
+        $to   = $_GET['to'] ?? date('Y-m-d', strtotime('+30 days'));
+        $stmt = $db->prepare(
+            'SELECT * FROM calendar_days WHERE day BETWEEN :from AND :to ORDER BY day'
+        );
+        $stmt->execute(['from' => $from, 'to' => $to]);
+        $rows = $stmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['is_workday'] = (int) $r['is_workday'];
+            $r['is_holiday'] = (int) $r['is_holiday'];
+        }
+        Json::out(['days' => $rows]);
+    }],
+
+    ['POST', '#^/api/calendar$#', function () use ($db) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $day = $b['day'] ?? null;
+        if (!$day) {
+            Json::out(['error' => 'day_required'], 422);
+        }
+        $db->prepare(
+            'INSERT INTO calendar_days (day, is_workday, is_holiday, name)
+             VALUES (:day, :work, :hol, :name)
+             ON DUPLICATE KEY UPDATE is_workday = VALUES(is_workday),
+                                     is_holiday = VALUES(is_holiday),
+                                     name = VALUES(name)'
+        )->execute([
+            'day'  => $day,
+            'work' => (int) ($b['is_workday'] ?? 1),
+            'hol'  => (int) ($b['is_holiday'] ?? 0),
+            'name' => $b['name'] ?? null,
+        ]);
+        Json::out(['status' => 'saved']);
+    }],
+
+    ['PATCH', '#^/api/calendar/(\d{4}-\d{2}-\d{2})$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $set = [];
+        $params = ['day' => $m[1]];
+        foreach (['is_workday', 'is_holiday', 'name'] as $f) {
+            if (array_key_exists($f, $b)) {
+                $set[] = "$f = :$f";
+                $params[$f] = $b[$f];
+            }
+        }
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+        $db->prepare('UPDATE calendar_days SET ' . implode(', ', $set) . ' WHERE day = :day')
+           ->execute($params);
+        Json::out(['status' => 'updated']);
+    }],
+
+    ['DELETE', '#^/api/calendar/(\d{4}-\d{2}-\d{2})$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $db->prepare('DELETE FROM calendar_days WHERE day = :day')->execute(['day' => $m[1]]);
+        Json::out(['status' => 'deleted']);
+    }],
+
+    // ------------------------------------------------------------ attendance
+    ['GET', '#^/api/attendance$#', function () use ($db) {
+        $from = $_GET['from'] ?? date('Y-m-d', strtotime('-30 days'));
+        $to   = $_GET['to'] ?? date('Y-m-d');
+
+        $where  = ['da.work_date BETWEEN :from AND :to'];
+        $params = ['from' => $from, 'to' => $to];
+
+        if (isset($_GET['employee_id']) && $_GET['employee_id'] !== '') {
+            $where[] = 'da.employee_id = :emp';
+            $params['emp'] = (int) $_GET['employee_id'];
+        }
+        if (isset($_GET['status']) && $_GET['status'] !== '') {
+            $where[] = 'da.status = :status';
+            $params['status'] = $_GET['status'];
+        }
+        if (isset($_GET['department_id']) && $_GET['department_id'] !== '') {
+            $where[] = 'e.department_id = :dept';
+            $params['dept'] = (int) $_GET['department_id'];
+        }
+
+        $join = 'FROM daily_attendance da
+                 JOIN employees e ON e.id = da.employee_id
+                 LEFT JOIN departments d ON d.id = e.department_id
+                 WHERE ' . implode(' AND ', $where);
+
+        $countStmt = $db->prepare('SELECT COUNT(*) ' . $join);
+        $countStmt->execute($params);
+        $total = (int) $countStmt->fetchColumn();
+
+        $limit  = max(1, min(1000, (int) ($_GET['limit'] ?? 100)));
+        $offset = max(0, (int) ($_GET['offset'] ?? 0));
+
+        $stmt = $db->prepare(
+            'SELECT da.*, e.name, e.employee_no, d.name AS department_name ' . $join .
+            ' ORDER BY da.work_date DESC, e.name ASC LIMIT ' . $limit . ' OFFSET ' . $offset
+        );
+        $stmt->execute($params);
+
+        Json::out([
+            'total'   => $total,
+            'limit'   => $limit,
+            'offset'  => $offset,
+            'records' => array_map('castDaily', $stmt->fetchAll()),
+        ]);
+    }],
+
+    ['GET', '#^/api/attendance/logs$#', function () use ($db) {
+        $from = $_GET['from'] ?? date('Y-m-d', strtotime('-7 days'));
+        $to   = $_GET['to'] ?? date('Y-m-d');
+
+        $where  = ['l.punch_time >= :from AND l.punch_time <= :to_end'];
+        $params = ['from' => $from . ' 00:00:00', 'to_end' => $to . ' 23:59:59'];
+
+        if (isset($_GET['employee_id']) && $_GET['employee_id'] !== '') {
+            $where[] = 'l.employee_id = :emp';
+            $params['emp'] = (int) $_GET['employee_id'];
+        }
+
+        $limit  = max(1, min(2000, (int) ($_GET['limit'] ?? 200)));
+        $offset = max(0, (int) ($_GET['offset'] ?? 0));
+
+        $stmt = $db->prepare(
+            'SELECT l.*, e.name AS employee_name
+             FROM attendance_logs l
+             LEFT JOIN employees e ON e.id = l.employee_id
+             WHERE ' . implode(' AND ', $where) .
+            ' ORDER BY l.punch_time DESC LIMIT ' . $limit . ' OFFSET ' . $offset
+        );
+        $stmt->execute($params);
+
+        $rows = $stmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['zk_uid'] = (int) $r['zk_uid'];
+            $r['employee_id'] = $r['employee_id'] === null ? null : (int) $r['employee_id'];
+            $r['status'] = $r['status'] === null ? null : (int) $r['status'];
+            $r['verify_mode'] = $r['verify_mode'] === null ? null : (int) $r['verify_mode'];
+        }
+        Json::out(['records' => $rows]);
+    }],
+
+    ['GET', '#^/api/employees/(\d+)/attendance$#', function ($m) use ($db) {
+        $from = $_GET['from'] ?? date('Y-m-d', strtotime('-30 days'));
+        $to   = $_GET['to'] ?? date('Y-m-d');
+
+        $stmt = $db->prepare(
+            'SELECT da.*, e.name, e.employee_no, d.name AS department_name
+             FROM daily_attendance da
+             JOIN employees e ON e.id = da.employee_id
+             LEFT JOIN departments d ON d.id = e.department_id
+             WHERE da.employee_id = :emp AND da.work_date BETWEEN :from AND :to
+             ORDER BY da.work_date ASC'
+        );
+        $stmt->execute(['emp' => (int) $m[1], 'from' => $from, 'to' => $to]);
+
+        Json::out([
+            'employee_id' => (int) $m[1],
+            'records'     => array_map('castDaily', $stmt->fetchAll()),
+        ]);
+    }],
+
+    // ------------------------------------------------------------ corrections
+    ['GET', '#^/api/corrections$#', function () use ($db) {
+        $where  = [];
+        $params = [];
+        if (isset($_GET['employee_id']) && $_GET['employee_id'] !== '') {
+            $where[] = 'ac.employee_id = :emp';
+            $params['emp'] = (int) $_GET['employee_id'];
+        }
+        if (isset($_GET['from']) && $_GET['from'] !== '') {
+            $where[] = 'ac.work_date >= :from';
+            $params['from'] = $_GET['from'];
+        }
+        if (isset($_GET['to']) && $_GET['to'] !== '') {
+            $where[] = 'ac.work_date <= :to';
+            $params['to'] = $_GET['to'];
+        }
+        $sql = 'SELECT ac.*, e.name AS employee_name
+                FROM attendance_corrections ac
+                JOIN employees e ON e.id = ac.employee_id';
+        if ($where) {
+            $sql .= ' WHERE ' . implode(' AND ', $where);
+        }
+        $sql .= ' ORDER BY ac.work_date DESC';
+        $stmt = $db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['employee_id'] = (int) $r['employee_id'];
+            $r['created_by'] = $r['created_by'] === null ? null : (int) $r['created_by'];
+        }
+        Json::out(['corrections' => $rows]);
+    }],
+
+    ['POST', '#^/api/corrections$#', function () use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $emp = (int) ($b['employee_id'] ?? 0);
+        $workDate = $b['work_date'] ?? null;
+        if ($emp <= 0 || !$workDate) {
+            Json::out(['error' => 'employee_id_and_work_date_required'], 422);
+        }
+        if (isset($b['check_in']) && strtotime($b['check_in']) === false) {
+            Json::out(['error' => 'invalid_check_in'], 422);
+        }
+        if (isset($b['check_out']) && strtotime($b['check_out']) === false) {
+            Json::out(['error' => 'invalid_check_out'], 422);
+        }
+        if (!findEmployee($db, $emp)) {
+            Json::out(['error' => 'employee_not_found'], 422);
+        }
+        $db->prepare(
+            'INSERT INTO attendance_corrections (employee_id, work_date, check_in, check_out, note, created_by)
+             VALUES (:emp, :date, :ci, :co, :note, :by)
+             ON DUPLICATE KEY UPDATE check_in = VALUES(check_in), check_out = VALUES(check_out), note = VALUES(note)'
+        )->execute([
+            'emp'  => $emp,
+            'date' => $workDate,
+            'ci'   => $b['check_in'] ?? null,
+            'co'   => $b['check_out'] ?? null,
+            'note' => $b['note'] ?? null,
+            'by'   => currentUser()['id'] ?? null,
+        ]);
+        AttendanceService::processRange($db, $config, $workDate, $workDate);
+        Json::out(['status' => 'saved'], 201);
+    }],
+
+    ['PATCH', '#^/api/corrections/(\d+)$#', function ($m) use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        $id = (int) $m[1];
+        $stmt = $db->prepare('SELECT * FROM attendance_corrections WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $corr = $stmt->fetch();
+        if (!$corr) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        $b = Json::body();
+        $set = [];
+        $params = [];
+        foreach (['check_in', 'check_out', 'note'] as $f) {
+            if (array_key_exists($f, $b)) {
+                if (($f === 'check_in' || $f === 'check_out') && $b[$f] !== null && strtotime((string) $b[$f]) === false) {
+                    Json::out(['error' => "invalid_$f"], 422);
+                }
+                $set[] = "$f = :$f";
+                $params[$f] = $b[$f];
+            }
+        }
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+        $db->prepare('UPDATE attendance_corrections SET ' . implode(', ', $set) . ' WHERE id = :id')
+           ->execute($params + ['id' => $id]);
+        AttendanceService::processRange($db, $config, $corr['work_date'], $corr['work_date']);
+        Json::out(['status' => 'updated']);
+    }],
+
+    ['DELETE', '#^/api/corrections/(\d+)$#', function ($m) use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        $stmt = $db->prepare('SELECT work_date FROM attendance_corrections WHERE id = :id');
+        $stmt->execute(['id' => (int) $m[1]]);
+        $workDate = $stmt->fetchColumn();
+        if ($workDate === false) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        $db->prepare('DELETE FROM attendance_corrections WHERE id = :id')->execute(['id' => (int) $m[1]]);
+        AttendanceService::processRange($db, $config, $workDate, $workDate);
+        Json::out(['status' => 'deleted']);
+    }],
+
+    // ------------------------------------------------------------------ leave
+    ['GET', '#^/api/leave$#', function () use ($db) {
+        $where  = [];
+        $params = [];
+        if (isset($_GET['status']) && $_GET['status'] !== '') {
+            $where[] = 'lr.status = :status';
+            $params['status'] = $_GET['status'];
+        }
+        if (isset($_GET['employee_id']) && $_GET['employee_id'] !== '') {
+            $where[] = 'lr.employee_id = :emp';
+            $params['emp'] = (int) $_GET['employee_id'];
+        }
+        $sql = 'SELECT lr.*, e.name AS employee_name
+                FROM leave_requests lr
+                JOIN employees e ON e.id = lr.employee_id';
+        if ($where) {
+            $sql .= ' WHERE ' . implode(' AND ', $where);
+        }
+        $sql .= ' ORDER BY lr.date_from DESC';
+        $stmt = $db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['employee_id'] = (int) $r['employee_id'];
+            if ($r['hours'] !== null) {
+                $r['hours'] = (float) $r['hours'];
+            }
+        }
+        Json::out(['leave_requests' => $rows]);
+    }],
+
+    ['POST', '#^/api/leave$#', function () use ($db) {
+        $b = Json::body();
+        $empId = (int) ($b['employee_id'] ?? 0);
+        $from  = $b['date_from'] ?? null;
+        $to    = $b['date_to'] ?? null;
+
+        if ($empId <= 0 || !$from || !$to || strtotime($from) > strtotime($to)) {
+            Json::out(['error' => 'invalid_leave_range'], 422);
+        }
+        if (!findEmployee($db, $empId)) {
+            Json::out(['error' => 'employee_not_found'], 422);
+        }
+
+        $db->prepare(
+            'INSERT INTO leave_requests (employee_id, date_from, date_to, type, hours, status)
+             VALUES (:emp, :from, :to, :type, :hours, :status)'
+        )->execute([
+            'emp'    => $empId,
+            'from'   => $from,
+            'to'     => $to,
+            'type'   => $b['type'] ?? 'annual',
+            'hours'  => $b['hours'] ?? null,
+            'status' => $b['status'] ?? 'pending',
+        ]);
+        Json::out(['id' => (int) $db->lastInsertId()], 201);
+    }],
+
+    ['PATCH', '#^/api/leave/(\d+)$#', function ($m) use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        $id = (int) $m[1];
+        $b = Json::body();
+        $dates = $db->prepare('SELECT date_from, date_to FROM leave_requests WHERE id = :id');
+        $dates->execute(['id' => $id]);
+        $d = $dates->fetch();
+        if (!$d) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        if (isset($b['status']) && !in_array($b['status'], ['pending', 'approved', 'rejected'], true)) {
+            Json::out(['error' => 'invalid_status'], 422);
+        }
+        $set = [];
+        $params = [];
+        foreach (['status', 'date_from', 'date_to', 'type', 'hours'] as $f) {
+            if (array_key_exists($f, $b)) {
+                $set[] = "$f = :$f";
+                $params[$f] = $b[$f];
+            }
+        }
+        if (!$set) {
+            Json::out(['error' => 'no_fields_provided'], 422);
+        }
+        $db->prepare('UPDATE leave_requests SET ' . implode(', ', $set) . ' WHERE id = :id')
+           ->execute($params + ['id' => $id]);
+
+        // Recompute affected days so leave/absence reflects the new state.
+        $ranges = [];
+        if (isset($b['date_from']) || isset($b['date_to'])) {
+            $nf = $b['date_from'] ?? $d['date_from'];
+            $nt = $b['date_to'] ?? $d['date_to'];
+            if ($nf !== $d['date_from'] || $nt !== $d['date_to']) {
+                $ranges[] = [$nf, $nt];
+            }
+        }
+        $ranges[] = [$d['date_from'], $d['date_to']];
+        foreach ($ranges as [$rf, $rt]) {
+            AttendanceService::processRange($db, $config, $rf, $rt);
+        }
+
+        Json::out(['status' => 'updated']);
+    }],
+
+    ['DELETE', '#^/api/leave/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $db->prepare('DELETE FROM leave_requests WHERE id = :id')->execute(['id' => (int) $m[1]]);
+        Json::out(['status' => 'deleted']);
+    }],
+
+    // ---------------------------------------------------------------- payroll
+    ['GET', '#^/api/payroll/runs$#', function () use ($db) {
+        requireRole(['admin', 'hr']);
+        $rows = $db->query(
+            'SELECT pr.*,
+                (SELECT COUNT(*) FROM payroll_lines pl WHERE pl.run_id = pr.id) AS line_count,
+                (SELECT COALESCE(SUM(pl.net_pay), 0) FROM payroll_lines pl WHERE pl.run_id = pr.id) AS total_net
+             FROM payroll_runs pr
+             ORDER BY pr.period_end DESC, pr.id DESC'
+        )->fetchAll();
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['line_count'] = (int) $r['line_count'];
+            $r['total_net'] = (float) $r['total_net'];
+        }
+        Json::out(['runs' => $rows]);
+    }],
+
+    ['GET', '#^/api/payroll/runs/(\d+)$#', function ($m) use ($db) {
+        requireRole(['admin', 'hr']);
+        $stmt = $db->prepare('SELECT * FROM payroll_runs WHERE id = :id');
+        $stmt->execute(['id' => (int) $m[1]]);
+        $run = $stmt->fetch();
+        if (!$run) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        $run['id'] = (int) $run['id'];
+
+        $lines = $db->prepare(
+            'SELECT pl.*, e.name AS employee_name, e.employee_no, d.name AS department_name
+             FROM payroll_lines pl
+             JOIN employees e ON e.id = pl.employee_id
+             LEFT JOIN departments d ON d.id = e.department_id
+             WHERE pl.run_id = :id
+             ORDER BY e.name'
+        );
+        $lines->execute(['id' => (int) $m[1]]);
+        $ls = $lines->fetchAll();
+        foreach ($ls as &$l) {
+            foreach (['id', 'run_id', 'employee_id', 'late_minutes_total', 'leave_days'] as $f) {
+                $l[$f] = (int) $l[$f];
+            }
+            foreach (['regular_hours', 'overtime_hours', 'absent_days_total',
+                      'gross_pay', 'deductions', 'net_pay'] as $f) {
+                $l[$f] = (float) $l[$f];
+            }
+        }
+
+        Json::out(['run' => $run, 'lines' => $ls]);
+    }],
+
+    ['POST', '#^/api/payroll/runs$#', function () use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $start = $b['start'] ?? null;
+        $end   = $b['end'] ?? null;
+        $desc  = $b['description'] ?? 'Payroll';
+
+        if (!$start || !$end) {
+            Json::out(['error' => 'start_and_end_required'], 422);
+        }
+
+        try {
+            $result = PayrollService::run($db, $config['payroll'] ?? [], $start, $end, $desc);
+        } catch (Throwable $e) {
+            Json::out(['error' => 'payroll_failed', 'message' => $e->getMessage()], 400);
+        }
+
+        if (($result['run_id'] ?? null) === null) {
+            Json::out(['message' => 'no_worked_days_in_period', 'run' => $result], 200);
+        }
+        Json::out(['message' => 'created', 'run' => $result], 201);
+    }],
+
+    ['POST', '#^/api/payroll/runs/(\d+)/approve$#', function ($m) use ($db) {
+        requireRole(['admin']);
+        $stmt = $db->prepare('SELECT id FROM payroll_runs WHERE id = :id');
+        $stmt->execute(['id' => (int) $m[1]]);
+        if (!$stmt->fetch()) {
+            Json::out(['error' => 'not_found'], 404);
+        }
+        $db->prepare("UPDATE payroll_runs SET status = 'approved' WHERE id = :id")
+           ->execute(['id' => (int) $m[1]]);
+        Json::out(['status' => 'approved']);
+    }],
+
+    // -------------------------------------------------------------- dashboard
+    ['GET', '#^/api/dashboard$#', function () use ($db) {
+        $date = $_GET['date'] ?? date('Y-m-d');
+        $todayStart = date('Y-m-d', strtotime($date));
+        $trendFrom  = date('Y-m-d', strtotime($todayStart . ' -6 days'));
+
+        $totalActive = (int) $db->query('SELECT COUNT(*) FROM employees WHERE active = 1')->fetchColumn();
+
+        $countsStmt = $db->prepare(
+            'SELECT da.status, COUNT(*) AS c
+             FROM daily_attendance da
+             JOIN employees e ON e.id = da.employee_id
+             WHERE da.work_date = :date AND e.active = 1
+             GROUP BY da.status'
+        );
+        $countsStmt->execute(['date' => $todayStart]);
+        $counts = [];
+        foreach ($countsStmt->fetchAll() as $r) {
+            $counts[$r['status']] = (int) $r['c'];
+        }
+
+        $trendStmt = $db->prepare(
+            'SELECT da.work_date, da.status, COUNT(*) AS c
+             FROM daily_attendance da
+             JOIN employees e ON e.id = da.employee_id
+             WHERE e.active = 1 AND da.work_date BETWEEN :from AND :to
+             GROUP BY da.work_date, da.status
+             ORDER BY da.work_date'
+        );
+        $trendStmt->execute(['from' => $trendFrom, 'to' => $todayStart]);
+        $trend = [];
+        foreach ($trendStmt->fetchAll() as $r) {
+            $trend[$r['work_date']][$r['status']] = (int) $r['c'];
+        }
+
+        Json::out([
+            'date'         => $todayStart,
+            'total_active' => $totalActive,
+            'today'        => $counts,
+            'trend_7d'     => $trend,
+        ]);
+    }],
+
+    // ------------------------------------------------------------------ device
+    ['GET', '#^/api/device/users$#', function () use ($config) {
+        requireRole(['admin', 'hr']);
+        try {
+            withDevice($config, function (ZKTeco $zk) {
+                $users = $zk->getUser();
+                $list = [];
+                foreach ($users as $u) {
+                    $list[] = [
+                        'uid'    => (int) ($u['uid'] ?? $u['id'] ?? 0),
+                        'userid' => $u['userid'] ?? null,
+                        'name'   => $u['name'] ?? null,
+                        'role'   => (int) ($u['role'] ?? 0),
+                        'cardno' => isset($u['cardno']) ? trim((string) $u['cardno']) : null,
+                    ];
+                }
+                Json::out(['users' => $list]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['GET', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config) {
+        requireRole(['admin', 'hr']);
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($m) {
+                $fingerprints = $zk->getFingerprint((int) $m[1]);
+                $out = [];
+                foreach ($fingerprints as $finger => $tpl) {
+                    $out[(int) $finger] = base64_encode($tpl);
+                }
+                Json::out(['uid' => (int) $m[1], 'fingerprints' => $out]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['POST', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $finger = (int) ($b['finger'] ?? -1);
+        $tpl = base64_decode((string) ($b['template_base64'] ?? ''));
+        if ($finger < 0 || $finger > 9 || $tpl === false || $tpl === '') {
+            Json::out(['error' => 'valid_finger_and_template_base64_required'], 422);
+        }
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($m, $finger, $tpl) {
+                $ok = $zk->enrollFingerprint((int) $m[1], $finger, $tpl);
+                Json::out(['uid' => (int) $m[1], 'finger' => $finger, 'enrolled' => (bool) $ok]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['DELETE', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $fingers = array_map('intval', (array) ($b['fingers'] ?? []));
+        if (!$fingers) {
+            Json::out(['error' => 'fingers_required'], 422);
+        }
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($m, $fingers) {
+                $removed = $zk->removeFingerprint((int) $m[1], $fingers);
+                Json::out(['uid' => (int) $m[1], 'removed' => $removed]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['GET', '#^/api/device/users/(\d+)/faces$#', function ($m) use ($config) {
+        requireRole(['admin', 'hr']);
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($m) {
+                $faces = $zk->getFaceData((int) $m[1]);
+                $out = [];
+                foreach ($faces as $faceId => $info) {
+                    $out[(int) $faceId] = [
+                        'template' => base64_encode($info['template'] ?? ''),
+                        'size'    => (int) ($info['size'] ?? 0),
+                        'quality' => (int) ($info['quality'] ?? 0),
+                    ];
+                }
+                Json::out(['uid' => (int) $m[1], 'faces' => $out]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['POST', '#^/api/device/users/(\d+)/faces$#', function ($m) use ($config) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $tpl = base64_decode((string) ($b['template_base64'] ?? ''));
+        if ($tpl === false || $tpl === '') {
+            Json::out(['error' => 'template_base64_required'], 422);
+        }
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($m, $tpl) {
+                $ok = $zk->enrollFaceTemplate((int) $m[1], $tpl);
+                Json::out(['uid' => (int) $m[1], 'enrolled' => (bool) $ok]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['GET', '#^/api/device/users/(\d+)$#', function ($m) use ($config, $db) {
+        requireRole(['admin', 'hr']);
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($m, $db) {
+                $users = $zk->getUser();
+                $detail = null;
+                foreach ($users as $u) {
+                    if ((int) ($u['uid'] ?? -1) === (int) $m[1]) {
+                        $detail = [
+                            'uid'    => (int) $u['uid'],
+                            'userid' => $u['userid'] ?? null,
+                            'name'   => $u['name'] ?? null,
+                            'role'   => (int) ($u['role'] ?? 0),
+                            'cardno' => isset($u['cardno']) ? trim((string) $u['cardno']) : null,
+                        ];
+                        break;
+                    }
+                }
+                if (!$detail) {
+                    Json::out(['error' => 'device_user_not_found'], 404);
+                }
+                $fingerprints = $zk->getFingerprint((int) $m[1]);
+                $detail['fingerprint_count'] = count($fingerprints);
+                Json::out(['user' => $detail]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['POST', '#^/api/device/users$#', function () use ($config, $db) {
+        requireRole(['admin', 'hr']);
+        $b = Json::body();
+        $zkUid = (int) ($b['zk_uid'] ?? 0);
+        $zkUserid = (string) ($b['zk_userid'] ?? '');
+        $name = trim((string) ($b['name'] ?? ''));
+        if ($zkUid <= 0 || $zkUserid === '' || $name === '') {
+            Json::out(['error' => 'zk_uid_userid_name_required'], 422);
+        }
+        if (strlen($name) > 24 || strlen($zkUserid) > 9) {
+            Json::out(['error' => 'device_limits_name_24_userid_9'], 422);
+        }
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($b, $zkUid, $zkUserid, $name, $db) {
+                $ok = $zk->setUser(
+                    $zkUid,
+                    $zkUserid,
+                    $name,
+                    (string) ($b['password'] ?? ''),
+                    (int) ($b['role'] ?? 0),
+                    (int) ($b['cardno'] ?? 0)
+                );
+                if (!$ok) {
+                    Json::out(['error' => 'device_set_user_failed'], 400);
+                }
+                // Mirror into the local DB.
+                $db->prepare(
+                    'INSERT INTO employees (zk_uid, zk_userid, name, role, active)
+                     VALUES (:uid, :userid, :name, :role, 1)
+                     ON DUPLICATE KEY UPDATE name = VALUES(name), role = VALUES(role)'
+                )->execute([
+                    'uid'    => $zkUid,
+                    'userid' => $zkUserid,
+                    'name'   => mb_substr($name, 0, 100),
+                    'role'   => (int) ($b['role'] ?? 0),
+                ]);
+                Json::out(['uid' => $zkUid, 'created' => true], 201);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['DELETE', '#^/api/device/users/(\d+)$#', function ($m) use ($config, $db) {
+        requireRole(['admin', 'hr']);
+        try {
+            withDevice($config, function (ZKTeco $zk) use ($m, $db) {
+                $ok = $zk->removeUser((int) $m[1]);
+                if (!$ok) {
+                    Json::out(['error' => 'device_remove_user_failed'], 400);
+                }
+                $db->prepare('UPDATE employees SET active = 0 WHERE zk_uid = :uid')
+                   ->execute(['uid' => (int) $m[1]]);
+                Json::out(['uid' => (int) $m[1], 'removed' => true]);
+            });
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+    ['POST', '#^/api/device/sync$#', function () use ($db, $config) {
+        requireRole(['admin', 'hr']);
+        // Source is config-driven and defaults to 'device', so this route
+        // behaves exactly as before until config.php's 'source' is flipped.
+        $source = $config['source'] ?? 'device';
+        try {
+            $result = $source === 'biotime'
+                ? BioTimeSyncService::sync($db, $config)
+                : SyncService::sync($db, $config);
+            Json::out(['source' => $source, 'sync' => $result]);
+        } catch (Throwable $e) {
+            deviceError($e);
+        }
+    }],
+
+];
+
+// ---------------------------------------------------------------------------
+// Route matching
+// ---------------------------------------------------------------------------
+$pathMatched = false;
+foreach ($routes as [$rm, $pattern, $handler]) {
+    if (preg_match($pattern, $path, $m)) {
+        $pathMatched = true;
+        if ($rm === $method) {
+            $handler($m);
+        }
+    }
+}
+
+if ($pathMatched) {
+    Json::out(['error' => 'method_not_allowed'], 405);
+}
+Json::out(['error' => 'not_found', 'path' => $path], 404);

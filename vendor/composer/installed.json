@@ -1,0 +1,56 @@
+{
+    "packages": [
+        {
+            "name": "jmrashed/zkteco",
+            "version": "1.3.3",
+            "version_normalized": "1.3.3.0",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/jmrashed/zkteco.git",
+                "reference": "93450e482c0085d73c3e6dcc6525f0b9ca585042"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/jmrashed/zkteco/zipball/93450e482c0085d73c3e6dcc6525f0b9ca585042",
+                "reference": "93450e482c0085d73c3e6dcc6525f0b9ca585042",
+                "shasum": ""
+            },
+            "require": {
+                "ext-sockets": "*",
+                "php": "^8.1"
+            },
+            "require-dev": {
+                "friendsofphp/php-cs-fixer": "^3.0",
+                "orchestra/testbench": "^9.0",
+                "phpstan/phpstan": "^1.12",
+                "phpunit/phpunit": "^10.0"
+            },
+            "time": "2026-04-03T11:20:07+00:00",
+            "type": "library",
+            "installation-source": "dist",
+            "autoload": {
+                "psr-4": {
+                    "Jmrashed\\Zkteco\\": "src"
+                }
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "MIT"
+            ],
+            "authors": [
+                {
+                    "name": "Md Rasheduzzaman",
+                    "email": "jmrashed@gmail.com"
+                }
+            ],
+            "description": "ZKTeco Package For Laravel. This package provides seamless integration with ZKTeco devices within Laravel applications, enabling communication with attendance devices such as fingerprint, face recognition, or RFID using UDP protocol.",
+            "support": {
+                "issues": "https://github.com/jmrashed/zkteco/issues",
+                "source": "https://github.com/jmrashed/zkteco/tree/v1.3.3"
+            },
+            "install-path": "../jmrashed/zkteco"
+        }
+    ],
+    "dev": true,
+    "dev-package-names": []
+}
