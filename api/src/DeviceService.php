@@ -8,12 +8,14 @@ use PDO;
 
 /**
  * Multi-machine registry helper. Stores ZKTeco terminals and BioTime 8.5
- * servers in the `devices` table and builds per-device config overrides so
- * Device::connect(), SyncService::sync(), and BioTimeSyncService::sync()
- * keep working unchanged with config.php as a fallback.
+ * servers in the `devices` table, encrypts stored BioTime passwords at rest
+ * with AES-256-GCM, and builds per-device config overrides so Device::connect(),
+ * SyncService::sync(), and BioTimeSyncService::sync() keep working unchanged.
  */
 final class DeviceService
 {
+    private const ENC_PREFIX = 'enc:v1:';
+
     public static function ensureTable(PDO $db): void
     {
         $db->exec(
@@ -35,9 +37,60 @@ final class DeviceService
         );
     }
 
-    /**
-     * Public-safe row projection (never leaks the stored BioTime password).
-     */
+    private static function key(array $baseConfig): string
+    {
+        $raw = (string) ($baseConfig['app_key'] ?? '');
+        if ($raw === '') {
+            $db = $baseConfig['database'] ?? [];
+            $raw = 'rollcall:' . ($db['name'] ?? '') . ':' . ($db['user'] ?? '') . ':' . ($db['password'] ?? '');
+        }
+        return hash('sha256', $raw, true);
+    }
+
+    public static function encryptSecret(array $baseConfig, ?string $plain): ?string
+    {
+        if ($plain === null || $plain === '') {
+            return null;
+        }
+        if (str_starts_with($plain, self::ENC_PREFIX)) {
+            return $plain;
+        }
+        if (!function_exists('openssl_encrypt')) {
+            throw new \RuntimeException('OpenSSL extension is required to encrypt device credentials.');
+        }
+        $iv  = random_bytes(12);
+        $tag = '';
+        $ct  = openssl_encrypt($plain, 'aes-256-gcm', self::key($baseConfig), OPENSSL_RAW_DATA, $iv, $tag);
+        if ($ct === false) {
+            throw new \RuntimeException('Failed to encrypt device password.');
+        }
+        return self::ENC_PREFIX . base64_encode($iv . $tag . $ct);
+    }
+
+    public static function decryptSecret(array $baseConfig, ?string $stored): string
+    {
+        if ($stored === null || $stored === '') {
+            return '';
+        }
+        if (!str_starts_with($stored, self::ENC_PREFIX)) {
+            // Legacy plaintext row — still readable until re-encrypted.
+            return $stored;
+        }
+        $blob = base64_decode(substr($stored, strlen(self::ENC_PREFIX)), true);
+        if ($blob === false || strlen($blob) < 28) {
+            throw new \RuntimeException('Stored device password is corrupted.');
+        }
+        $iv  = substr($blob, 0, 12);
+        $tag = substr($blob, 12, 16);
+        $ct  = substr($blob, 28);
+        $pt  = openssl_decrypt($ct, 'aes-256-gcm', self::key($baseConfig), OPENSSL_RAW_DATA, $iv, $tag);
+        if ($pt === false) {
+            throw new \RuntimeException('Could not decrypt stored device password.');
+        }
+        return $pt;
+    }
+
+    /** Public-safe row projection (never leaks stored BioTime password). */
     public static function present(array $row): array
     {
         return [
@@ -64,10 +117,6 @@ final class DeviceService
         return $row ?: null;
     }
 
-    /**
-     * Build a config array scoped to the given `devices` row so existing
-     * services (Device, SyncService, BioTimeSyncService) can consume it.
-     */
     public static function configFor(array $baseConfig, array $device): array
     {
         $cfg = $baseConfig;
@@ -87,7 +136,7 @@ final class DeviceService
             $cfg['biotime'] = [
                 'base_url' => $baseUrl,
                 'username' => (string) ($device['username'] ?? ''),
-                'password' => (string) ($device['password'] ?? ''),
+                'password' => self::decryptSecret($baseConfig, $device['password'] ?? null),
                 'timeout'  => max(5, (int) ($device['timeout'] ?? 30)),
             ];
         } else {
@@ -104,10 +153,6 @@ final class DeviceService
         return $cfg;
     }
 
-    /**
-     * Fast reachability test for a device row (TCP probe for ZKTeco,
-     * login test for BioTime).
-     */
     public static function testConnection(array $baseConfig, array $device): array
     {
         $start = microtime(true);

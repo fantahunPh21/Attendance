@@ -4,3 +4,6 @@ config.php
 !schema.sql
 !seed_demo.sql
 *.log
+
+config.php
+backup_*.sql

@@ -174,6 +174,50 @@ function deviceError(Throwable $e): void
     Json::out(['error' => 'device_error', 'message' => $e->getMessage()], 503);
 }
 
+/**
+ * Resolve the config for the requested ?device_id= (falling back to config.php).
+ * Refuses BioTime servers on TCP-only endpoints so BioTime IDs can never hit
+ * a physical terminal by accident.
+ */
+function resolveTcpDeviceConfig(PDO $db, array $config): array
+{
+    $devCfg = $config;
+    $devId = $_GET['device_id'] ?? null;
+    if ($devId !== null && $devId !== '') {
+        DeviceService::ensureTable($db);
+        $dev = DeviceService::find($db, (int) $devId);
+        if (!$dev) {
+            Json::out(['error' => 'device_not_found', 'message' => 'Selected machine was not found.'], 404);
+        }
+        if ($dev['source_type'] === 'biotime') {
+            Json::out([
+                'error'   => 'biotime_read_only',
+                'message' => 'This action only applies to direct ZKTeco TCP terminals, not BioTime servers.',
+            ], 400);
+        }
+        $devCfg = DeviceService::configFor($config, $dev);
+    } elseif (($config['source'] ?? 'device') === 'biotime') {
+        // When no device_id is passed, refuse accidental BioTime -> default TCP
+        // confusion? Leave legacy default TCP behavior intact for callers using
+        // config['device'].
+    }
+    return $devCfg;
+}
+
+/**
+ * For 'user'-role logins, restrict visibility strictly to their linked
+ * employee_id (0 if none is linked, so queries match nothing).
+ * Returns null for admin/hr (unrestricted).
+ */
+function scopedEmployeeId(): ?int
+{
+    $u = currentUser();
+    if (!$u || in_array($u['role'], ['admin', 'hr'], true)) {
+        return null;
+    }
+    return isset($u['employee_id']) && $u['employee_id'] !== null ? (int) $u['employee_id'] : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Routes.
 // ---------------------------------------------------------------------------
@@ -417,6 +461,12 @@ $routes = [
             $params['active'] = ($active === '1' || $active === 'true') ? 1 : 0;
         }
 
+        $scoped = scopedEmployeeId();
+        if ($scoped !== null) {
+            $where[] = 'e.id = :scoped_emp';
+            $params['scoped_emp'] = $scoped;
+        }
+
         $sql = 'SELECT e.*, d.name AS department_name
                 FROM employees e
                 LEFT JOIN departments d ON d.id = e.department_id';
@@ -470,6 +520,10 @@ $routes = [
     }],
 
     ['GET', '#^/api/employees/(\d+)$#', function ($m) use ($db) {
+        $scoped = scopedEmployeeId();
+        if ($scoped !== null && $scoped !== (int) $m[1]) {
+            Json::out(['error' => 'forbidden', 'message' => 'You can only view your own employee record.'], 403);
+        }
         $emp = findEmployee($db, (int) $m[1]);
         if (!$emp) {
             Json::out(['error' => 'not_found'], 404);
@@ -776,6 +830,12 @@ $routes = [
             $params['dept'] = (int) $_GET['department_id'];
         }
 
+        $scoped = scopedEmployeeId();
+        if ($scoped !== null) {
+            $where[] = 'da.employee_id = :scoped_emp';
+            $params['scoped_emp'] = $scoped;
+        }
+
         $join = 'FROM daily_attendance da
                  JOIN employees e ON e.id = da.employee_id
                  LEFT JOIN departments d ON d.id = e.department_id
@@ -813,6 +873,11 @@ $routes = [
             $where[] = 'l.employee_id = :emp';
             $params['emp'] = (int) $_GET['employee_id'];
         }
+        $scoped = scopedEmployeeId();
+        if ($scoped !== null) {
+            $where[] = 'l.employee_id = :scoped_emp';
+            $params['scoped_emp'] = $scoped;
+        }
 
         $limit  = max(1, min(2000, (int) ($_GET['limit'] ?? 200)));
         $offset = max(0, (int) ($_GET['offset'] ?? 0));
@@ -838,6 +903,10 @@ $routes = [
     }],
 
     ['GET', '#^/api/employees/(\d+)/attendance$#', function ($m) use ($db) {
+        $scoped = scopedEmployeeId();
+        if ($scoped !== null && $scoped !== (int) $m[1]) {
+            Json::out(['error' => 'forbidden', 'message' => 'You can only view your own attendance history.'], 403);
+        }
         $from = $_GET['from'] ?? date('Y-m-d', strtotime('-30 days'));
         $to   = $_GET['to'] ?? date('Y-m-d');
 
@@ -1235,7 +1304,7 @@ $routes = [
         Json::out(['devices' => array_map([DeviceService::class, 'present'], $rows)]);
     }],
 
-    ['POST', '#^/api/devices$#', function () use ($db) {
+    ['POST', '#^/api/devices$#', function () use ($db, $config) {
         requireRole(['admin', 'hr']);
         DeviceService::ensureTable($db);
         $b = Json::body();
@@ -1263,7 +1332,7 @@ $routes = [
             'port'     => $port,
             'timeout'  => $timeout,
             'username' => ($b['username'] ?? '') !== '' ? (string) $b['username'] : null,
-            'password' => ($b['password'] ?? '') !== '' ? (string) $b['password'] : null,
+            'password' => ($b['password'] ?? '') !== '' ? DeviceService::encryptSecret($config, (string) $b['password']) : null,
             'location' => trim((string) ($b['location'] ?? '')) ?: null,
             'active'   => array_key_exists('active', $b) ? (int) $b['active'] : 1,
         ]);
@@ -1271,7 +1340,7 @@ $routes = [
         Json::out(['device' => DeviceService::present($row)], 201);
     }],
 
-    ['PATCH', '#^/api/devices/(\d+)$#', function ($m) use ($db) {
+    ['PATCH', '#^/api/devices/(\d+)$#', function ($m) use ($db, $config) {
         requireRole(['admin', 'hr']);
         DeviceService::ensureTable($db);
         $id = (int) $m[1];
@@ -1294,7 +1363,7 @@ $routes = [
         }
         if (array_key_exists('password', $b) && $b['password'] !== '' && $b['password'] !== null) {
             $set[] = 'password = :password';
-            $params['password'] = (string) $b['password'];
+            $params['password'] = DeviceService::encryptSecret($config, (string) $b['password']);
         }
         if (!$set) {
             Json::out(['error' => 'no_fields_provided'], 422);
@@ -1400,10 +1469,11 @@ $routes = [
         }
     }],
 
-    ['GET', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config) {
+    ['GET', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         try {
-            withDevice($config, function (ZKTeco $zk) use ($m) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($m) {
                 $fingerprints = $zk->getFingerprint((int) $m[1]);
                 $out = [];
                 foreach ($fingerprints as $finger => $tpl) {
@@ -1416,8 +1486,9 @@ $routes = [
         }
     }],
 
-    ['POST', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config) {
+    ['POST', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         $b = Json::body();
         $finger = (int) ($b['finger'] ?? -1);
         $tpl = base64_decode((string) ($b['template_base64'] ?? ''));
@@ -1425,7 +1496,7 @@ $routes = [
             Json::out(['error' => 'valid_finger_and_template_base64_required'], 422);
         }
         try {
-            withDevice($config, function (ZKTeco $zk) use ($m, $finger, $tpl) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($m, $finger, $tpl) {
                 $ok = $zk->enrollFingerprint((int) $m[1], $finger, $tpl);
                 return [['uid' => (int) $m[1], 'finger' => $finger, 'enrolled' => (bool) $ok], 200];
             });
@@ -1434,15 +1505,16 @@ $routes = [
         }
     }],
 
-    ['DELETE', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config) {
+    ['DELETE', '#^/api/device/users/(\d+)/fingerprints$#', function ($m) use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         $b = Json::body();
         $fingers = array_map('intval', (array) ($b['fingers'] ?? []));
         if (!$fingers) {
             Json::out(['error' => 'fingers_required'], 422);
         }
         try {
-            withDevice($config, function (ZKTeco $zk) use ($m, $fingers) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($m, $fingers) {
                 $removed = $zk->removeFingerprint((int) $m[1], $fingers);
                 return [['uid' => (int) $m[1], 'removed' => $removed], 200];
             });
@@ -1451,10 +1523,11 @@ $routes = [
         }
     }],
 
-    ['GET', '#^/api/device/users/(\d+)/faces$#', function ($m) use ($config) {
+    ['GET', '#^/api/device/users/(\d+)/faces$#', function ($m) use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         try {
-            withDevice($config, function (ZKTeco $zk) use ($m) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($m) {
                 $faces = $zk->getFaceData((int) $m[1]);
                 $out = [];
                 foreach ($faces as $faceId => $info) {
@@ -1471,15 +1544,16 @@ $routes = [
         }
     }],
 
-    ['POST', '#^/api/device/users/(\d+)/faces$#', function ($m) use ($config) {
+    ['POST', '#^/api/device/users/(\d+)/faces$#', function ($m) use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         $b = Json::body();
         $tpl = base64_decode((string) ($b['template_base64'] ?? ''));
         if ($tpl === false || $tpl === '') {
             Json::out(['error' => 'template_base64_required'], 422);
         }
         try {
-            withDevice($config, function (ZKTeco $zk) use ($m, $tpl) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($m, $tpl) {
                 $ok = $zk->enrollFaceTemplate((int) $m[1], $tpl);
                 return [['uid' => (int) $m[1], 'enrolled' => (bool) $ok], 200];
             });
@@ -1490,8 +1564,9 @@ $routes = [
 
     ['GET', '#^/api/device/users/(\d+)$#', function ($m) use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         try {
-            withDevice($config, function (ZKTeco $zk) use ($m, $db) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($m, $db) {
                 $users = $zk->getUser();
                 $detail = null;
                 foreach ($users as $u) {
@@ -1520,6 +1595,7 @@ $routes = [
 
     ['POST', '#^/api/device/users$#', function () use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         $b = Json::body();
         $zkUid = (int) ($b['zk_uid'] ?? 0);
         $zkUserid = (string) ($b['zk_userid'] ?? '');
@@ -1531,7 +1607,7 @@ $routes = [
             Json::out(['error' => 'device_limits_name_24_userid_9'], 422);
         }
         try {
-            withDevice($config, function (ZKTeco $zk) use ($b, $zkUid, $zkUserid, $name, $db) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($b, $zkUid, $zkUserid, $name, $db) {
                 $ok = $zk->setUser(
                     $zkUid,
                     $zkUserid,
@@ -1563,8 +1639,9 @@ $routes = [
 
     ['DELETE', '#^/api/device/users/(\d+)$#', function ($m) use ($config, $db) {
         requireRole(['admin', 'hr']);
+        $devCfg = resolveTcpDeviceConfig($db, $config);
         try {
-            withDevice($config, function (ZKTeco $zk) use ($m, $db) {
+            withDevice($devCfg, function (ZKTeco $zk) use ($m, $db) {
                 $ok = $zk->removeUser((int) $m[1]);
                 if (!$ok) {
                     return [['error' => 'device_remove_user_failed'], 400];

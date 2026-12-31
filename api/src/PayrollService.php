@@ -69,26 +69,45 @@ class PayrollService
             );
         }
 
-        // Only recompute days in the range that have no daily_attendance rows yet,
-        // so already-processed months run in under a second instead of minutes.
+        // Recompute any day in the range that is missing from daily_attendance
+        // OR has attendance_logs synced after that day was last processed, so
+        // late-synced punches are never skipped or underpaid.
         $processTo = min($end, date('Y-m-d', strtotime('-1 day')));
         if ($start <= $processTo) {
             $haveStmt = $db->prepare(
-                'SELECT DISTINCT work_date FROM daily_attendance WHERE work_date BETWEEN :s AND :e'
+                'SELECT work_date, MIN(processed_at) AS min_processed
+                 FROM daily_attendance
+                 WHERE work_date BETWEEN :s AND :e
+                 GROUP BY work_date'
             );
             $haveStmt->execute(['s' => $start, 'e' => $processTo]);
-            $haveDays = array_flip($haveStmt->fetchAll(PDO::FETCH_COLUMN));
+            $processedByDay = [];
+            foreach ($haveStmt->fetchAll() as $row) {
+                $processedByDay[(string) $row['work_date']] = (string) $row['min_processed'];
+            }
 
-            $missingFrom = null;
-            $missingTo   = null;
+            $logStmt = $db->prepare(
+                'SELECT DATE(punch_time) AS d, MAX(synced_at) AS max_synced
+                 FROM attendance_logs
+                 WHERE punch_time >= :s AND punch_time <= :e
+                 GROUP BY DATE(punch_time)'
+            );
+            $logStmt->execute(['s' => $start . ' 00:00:00', 'e' => $processTo . ' 23:59:59']);
+            $lastLogByDay = [];
+            foreach ($logStmt->fetchAll() as $row) {
+                $lastLogByDay[(string) $row['d']] = (string) $row['max_synced'];
+            }
+
+            $dirtyDays = [];
             for ($d = $start; $d <= $processTo; $d = date('Y-m-d', strtotime($d . ' +1 day'))) {
-                if (!isset($haveDays[$d])) {
-                    if ($missingFrom === null) $missingFrom = $d;
-                    $missingTo = $d;
+                if (!isset($processedByDay[$d])) {
+                    $dirtyDays[] = $d;
+                } elseif (isset($lastLogByDay[$d]) && $lastLogByDay[$d] >= $processedByDay[$d]) {
+                    $dirtyDays[] = $d;
                 }
             }
-            if ($missingFrom !== null) {
-                AttendanceService::processRange($db, $config, $missingFrom, $missingTo);
+            if ($dirtyDays) {
+                AttendanceService::processRange($db, $config, min($dirtyDays), max($dirtyDays));
             }
         }
 

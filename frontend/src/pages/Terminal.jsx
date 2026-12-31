@@ -182,9 +182,10 @@ export function Terminal({ notify }) {
   const handleEnroll = async (e) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
+    const qs = selectedDeviceId ? `?device_id=${selectedDeviceId}` : '';
     setSaving(true);
     try {
-      await api('/api/device/users', {
+      await api(`/api/device/users${qs}`, {
         method: 'POST',
         body: JSON.stringify({
           zk_uid: Number(f.get('zk_uid')),
@@ -205,9 +206,14 @@ export function Terminal({ notify }) {
   };
 
   const handleRemoveUser = async (uid, name) => {
-    if (!window.confirm(`Remove ${name || `UID ${uid}`} from the terminal and deactivate them locally?`)) return;
+    if (
+      !window.confirm(
+        `Remove ${name || `UID ${uid}`} from the selected terminal?\n\nThis will permanently delete their fingerprints and face templates from the device and deactivate them locally.`
+      )
+    ) return;
+    const qs = selectedDeviceId ? `?device_id=${selectedDeviceId}` : '';
     try {
-      await api(`/api/device/users/${uid}`, { method: 'DELETE' });
+      await api(`/api/device/users/${uid}${qs}`, { method: 'DELETE' });
       notify(`Removed ${name || `UID ${uid}`} from terminal.`);
       loadUsers(selectedDeviceId);
     } catch (err) {
@@ -222,11 +228,12 @@ export function Terminal({ notify }) {
     setFaces({});
     setTplError('');
     setTplLoading(true);
+    const qs = selectedDeviceId ? `?device_id=${selectedDeviceId}` : '';
     try {
       const [detRes, fpRes, fcRes] = await Promise.all([
-        api(`/api/device/users/${u.uid}`),
-        api(`/api/device/users/${u.uid}/fingerprints`),
-        api(`/api/device/users/${u.uid}/faces`),
+        api(`/api/device/users/${u.uid}${qs}`),
+        api(`/api/device/users/${u.uid}/fingerprints${qs}`),
+        api(`/api/device/users/${u.uid}/faces${qs}`),
       ]);
       setTplDetail(detRes.user || u);
       setFingerprints(fpRes.fingerprints || {});
@@ -240,8 +247,9 @@ export function Terminal({ notify }) {
 
   const handleDeleteFinger = async (fingerIdx) => {
     if (!tplUser) return;
+    const qs = selectedDeviceId ? `?device_id=${selectedDeviceId}` : '';
     try {
-      await api(`/api/device/users/${tplUser.uid}/fingerprints`, {
+      await api(`/api/device/users/${tplUser.uid}/fingerprints${qs}`, {
         method: 'DELETE',
         body: JSON.stringify({ fingers: [Number(fingerIdx)] }),
       });
@@ -256,9 +264,10 @@ export function Terminal({ notify }) {
     e.preventDefault();
     if (!tplUser) return;
     const f = new FormData(e.currentTarget);
+    const qs = selectedDeviceId ? `?device_id=${selectedDeviceId}` : '';
     setSaving(true);
     try {
-      await api(`/api/device/users/${tplUser.uid}/fingerprints`, {
+      await api(`/api/device/users/${tplUser.uid}/fingerprints${qs}`, {
         method: 'POST',
         body: JSON.stringify({
           finger: Number(f.get('finger')),
@@ -279,9 +288,10 @@ export function Terminal({ notify }) {
     e.preventDefault();
     if (!tplUser) return;
     const f = new FormData(e.currentTarget);
+    const qs = selectedDeviceId ? `?device_id=${selectedDeviceId}` : '';
     setSaving(true);
     try {
-      await api(`/api/device/users/${tplUser.uid}/faces`, {
+      await api(`/api/device/users/${tplUser.uid}/faces${qs}`, {
         method: 'POST',
         body: JSON.stringify({
           template_base64: String(f.get('template_base64')).trim(),
@@ -450,10 +460,12 @@ export function Terminal({ notify }) {
           </div>
           <div className="header-actions">
             <span className="panel-sub tabular">{users.length} on device</span>
-            <button type="button" className="btn btn-sm" onClick={() => setEnrollOpen(true)}>
-              <Plus size={14} />
-              <span>Enroll user</span>
-            </button>
+            {devices.find((d) => String(d.id) === String(selectedDeviceId))?.source_type !== 'biotime' && (
+              <button type="button" className="btn btn-sm" onClick={() => setEnrollOpen(true)}>
+                <Plus size={14} />
+                <span>Enroll user</span>
+              </button>
+            )}
           </div>
         </div>
 
